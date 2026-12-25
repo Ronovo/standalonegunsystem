@@ -3,7 +3,7 @@ import os
 
 from flask import Flask, flash, g, redirect, session, url_for
 
-from ronovo_portfolio_auth import portfolio_sso
+from ronovo_portfolio_auth import portfolio_sso, web_session
 
 from webapp.players import Players
 
@@ -12,12 +12,10 @@ PROGRESS_KEYS = ("range", "destroyed")
 
 def create_app(config: dict | None = None) -> Flask:
     app = Flask(__name__)
-    app.config["SECRET_KEY"] = os.environ.get("GUNSYSTEM_SECRET_KEY") or os.urandom(24).hex()
     app.config["DATA_DIR"] = os.environ.get("DATA_DIR", "data")
-    app.config["SESSION_COOKIE_SECURE"] = os.environ.get("SECURE_COOKIES") == "1"
-    app.config["SESSION_COOKIE_SAMESITE"] = "Lax"
     if config:
         app.config.update(config)
+    web_session.configure(app, "gunsystem", app.config["DATA_DIR"])
 
     from webapp.views import bp
 
@@ -38,7 +36,7 @@ def add_portfolio_login(app: Flask) -> None:
     def progress():
         return {key: session.get(key) for key in PROGRESS_KEYS}
 
-    def portfolio_login(account, next_path):
+    def portfolio_login(account):
         # Progress this browser kept for a different account stays with that account instead of being
         # saved into this one. Progress made before any login has no owner and joins this account.
         if session.get("progress_owner", account["sub"]) != account["sub"]:
@@ -58,7 +56,7 @@ def add_portfolio_login(app: Flask) -> None:
         session["portfolio_sub"] = account["sub"]
         session["portfolio_user"] = account["username"]
         players.store(account["sub"], progress(), session.get("saved_at", 0))
-        return redirect(next_path or url_for("main.menu"))
+        return redirect(url_for("main.menu"))
 
     def portfolio_error(reason):
         flash(portfolio_sso.LOGIN_MESSAGES[reason])

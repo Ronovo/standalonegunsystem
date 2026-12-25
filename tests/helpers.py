@@ -1,29 +1,18 @@
-import base64
 import os
 import tempfile
-import time
 import unittest
 from unittest import mock
 from urllib.parse import parse_qs, urlsplit
 
-import jwt
-from cryptography.hazmat.primitives.asymmetric import rsa
-from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 from flask import Flask
+from ronovo_portfolio_auth import portfolio_sso
 
 from gunsystem import combat
 from webapp import create_app
 
 NO_PORTFOLIO = {"PORTFOLIO_SSO_URL": "", "PORTFOLIO_SSO_PUBLIC_KEY": ""}
 
-KEY = rsa.generate_private_key(public_exponent=65537, key_size=2048)
-PUBLIC_KEY = base64.b64encode(KEY.public_key().public_bytes(Encoding.DER, PublicFormat.SubjectPublicKeyInfo)).decode()
-
-
-def issue(sub="1", name="ronovo", aud="gunsystem"):
-    now = int(time.time())
-    return jwt.encode({"iss": "portfolio", "aud": aud, "sub": sub, "name": name, "iat": now, "exp": now + 300},
-                      KEY, algorithm="RS256")
+KEY, PUBLIC_KEY = portfolio_sso.new_key_pair()
 
 
 def make_app(test: unittest.TestCase, portfolio: bool = False) -> Flask:
@@ -50,7 +39,9 @@ def rolls(hit: bool = True, critical: bool = False):
     return mock.patch.object(combat._RNG, "randint", side_effect=randint)
 
 
-def log_in(client, sub="1", token=None):
+def log_in(client, sub="1", aud="gunsystem"):
     query = parse_qs(urlsplit(client.get("/sso/login").location).query)
     assert query["app"] == ["gunsystem"]
-    return client.post("/sso/callback", data={"state": query["state"][0], "token": token or issue(sub)})
+    state = query["state"][0]
+    return client.post("/sso/callback", data={"state": state,
+                                              "token": portfolio_sso.issue(KEY, aud, sub, "ronovo", state)})

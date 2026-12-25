@@ -26,7 +26,7 @@ Simple weapons system built in Python. The `gunsystem` library can be imported i
   - Build: `docker build -t gunsystem-web .`
   - Run: `docker run -d --name gunsystem-web -p 8000:8000 gunsystem-web`
   - Open http://127.0.0.1:8000
-  - Set `-e GUNSYSTEM_SECRET_KEY=<random string>` to keep range sessions valid across container restarts
+  - Add a volume at `/app/data`, or set `-e GUNSYSTEM_SECRET_KEY=<random string>`, to keep range sessions valid when the container is replaced
   - On every start the container runs `docker/git-sync.sh`, which fetches the latest commit on GitHub `main`
     over the code in the image, so a pushed commit goes live on the next restart. If GitHub can't be reached it
     starts on the code it already has. Set `-e REPO_URL=` to run exactly what is in the image instead
@@ -34,7 +34,7 @@ Simple weapons system built in Python. The `gunsystem` library can be imported i
     the packages listed in `pyproject.toml`, so they are pinned in one place
 
 ### Log in with a portfolio account
-  - The range and destroyed count are kept in the browser for 31 days
+  - The range and destroyed count are kept in the browser for 30 days
   - With `PORTFOLIO_SSO_URL` (the portfolio's address) and `PORTFOLIO_SSO_PUBLIC_KEY` (printed by the portfolio's `python sso.py`) set, the top bar offers to log in with a portfolio account. It reads **Log in as** and the portfolio username when this browser is logged in to the portfolio
   - While logged in, that progress is also kept for the portfolio account in `DATA_DIR` (`data` in the folder you run from, `/app/data` in the container, so add a volume there). Logging in on another browser takes whichever range is newer and the higher destroyed count
   - When a different account logs in on the same browser, the progress kept there for the last account stays with that account instead of joining the new one. Range played after logging out belongs to nobody, and joins whichever account logs in next

@@ -3,9 +3,8 @@ import tempfile
 import time
 import unittest
 from unittest import mock
-from urllib.parse import parse_qs, urlsplit
 
-from tests.helpers import issue, log_in, make_app, rolls
+from tests.helpers import log_in, make_app, rolls
 from webapp.players import Players
 
 
@@ -20,8 +19,8 @@ class PortfolioLoginTests(unittest.TestCase):
     def setUp(self):
         self.app = make_app(self, portfolio=True)
 
-    def log_in(self, client, sub="1", token=None):
-        return log_in(client, sub, token)
+    def log_in(self, client, sub="1", aud="gunsystem"):
+        return log_in(client, sub, aud)
 
     def range_weapon(self, client):
         with client.session_transaction() as session:
@@ -115,7 +114,7 @@ class PortfolioLoginTests(unittest.TestCase):
 
     def test_bad_token_is_refused_with_a_message(self):
         client = self.app.test_client()
-        response = self.log_in(client, token=issue(aud="casino"))
+        response = self.log_in(client, aud="casino")
         self.assertEqual(response.status_code, 302)
         self.assertEqual(response.location, "/")
         page = client.get("/").data
@@ -124,24 +123,17 @@ class PortfolioLoginTests(unittest.TestCase):
 
     def test_callback_without_a_login_in_progress_is_refused_with_a_message(self):
         client = self.app.test_client()
-        response = client.post("/sso/callback", data={"state": "nope", "token": issue()})
+        response = client.post("/sso/callback", data={"state": "nope", "token": "any"})
         self.assertEqual(response.status_code, 302)
         self.assertEqual(response.location, "/")
         page = client.get("/").data
         self.assertIn(b"Your portfolio login expired. Try again.", page)
         self.assertIn(b"Log in with portfolio account", page)
 
-    def test_login_returns_to_the_page_it_started_from(self):
-        client = self.app.test_client()
-        query = parse_qs(urlsplit(client.get("/sso/login?next=/range").location).query)
-        response = client.post("/sso/callback", data={"state": query["state"][0], "token": issue()})
-        self.assertEqual(response.status_code, 302)
-        self.assertEqual(response.location, "/range")
-
     def test_session_cookie_is_same_site_lax(self):
-        client = self.app.test_client()
-        response = client.get("/sso/login")
-        self.assertIn("SameSite=Lax", response.headers["Set-Cookie"])
+        response = self.log_in(self.app.test_client())
+        cookie = next(c for c in response.headers.getlist("Set-Cookie") if c.startswith("gunsystem_session="))
+        self.assertIn("SameSite=Lax", cookie)
 
 
 class PlayersTests(unittest.TestCase):

@@ -385,7 +385,7 @@ class WebAppTests(unittest.TestCase):
 
 class AppSettingsTests(unittest.TestCase):
     def setUp(self):
-        env = mock.patch.dict(os.environ, NO_PORTFOLIO)
+        env = mock.patch.dict(os.environ, NO_PORTFOLIO | {"GUNSYSTEM_SECRET_KEY": "test"})
         env.start()
         self.addCleanup(env.stop)
 
@@ -396,10 +396,11 @@ class AppSettingsTests(unittest.TestCase):
         self.assertEqual((app.config["SECRET_KEY"], app.config["DATA_DIR"], app.config["SESSION_COOKIE_SECURE"]),
                          ("from the shell", "elsewhere", True))
 
-    def test_without_settings_each_start_gets_its_own_key(self):
-        with mock.patch.dict(os.environ, {"GUNSYSTEM_SECRET_KEY": "", "SECURE_COOKIES": ""}):
+    def test_without_settings_the_key_is_kept_in_the_data_folder(self):
+        with (tempfile.TemporaryDirectory() as data_dir,
+              mock.patch.dict(os.environ, {"GUNSYSTEM_SECRET_KEY": "", "SECURE_COOKIES": "", "DATA_DIR": data_dir})):
             first, second = create_app(), create_app()
-        self.assertNotEqual(first.config["SECRET_KEY"], second.config["SECRET_KEY"])
+        self.assertEqual(first.config["SECRET_KEY"], second.config["SECRET_KEY"])
         self.assertFalse(first.config["SESSION_COOKIE_SECURE"])
 
     def test_python_dash_m_webapp_serves_the_app(self):
