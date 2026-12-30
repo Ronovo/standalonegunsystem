@@ -1,12 +1,12 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import { loadScripts, trackListeners } from './helpers.js';
+import { blockStorage, loadScripts, setReducedMotion, trackListeners } from './helpers.js';
 
 trackListeners();
 
 beforeEach(() => {
   vi.useFakeTimers();
-  vi.stubGlobal('matchMedia', vi.fn(() => ({ matches: false })));
+  setReducedMotion(false);
 });
 
 afterEach(() => {
@@ -15,9 +15,8 @@ afterEach(() => {
 });
 
 const state = (over = {}) => ({
-  weapon: { ammo: 7, max_ammo: 7, pellets: 1, reload_seconds: 2 },
+  weapon: { ammo: 7, max_ammo: 7 },
   dummy: { health: 200, max_health: 200, destroyed: false },
-  hit_chance: 0.8,
   pulls: 0,
   last_pull: null,
   ...over,
@@ -25,7 +24,7 @@ const state = (over = {}) => ({
 
 const panels = ({ ammo = 7, health = 200, destroyed = false, lane = true } = {}) => `
   <span class="pips" data-bind="pips">${'<i class="on"></i>'.repeat(ammo)}${'<i></i>'.repeat(7 - ammo)}</span>
-  <span data-bind="ammo">${ammo}/7</span>
+  <span data-bind="ammo">${ammo}</span>/7
   <span class="meter health"><span class="meter-fill" style="width: ${health / 2}%"></span></span>
   <span data-bind="health">${health}</span>
   ${lane ? `<div class="dummy${destroyed ? ' destroyed' : ''}" data-bind="dummy"></div>
@@ -43,9 +42,10 @@ const page = (current = state(), html = panels()) => `
   <script type="application/json" id="range-state">${JSON.stringify(current)}</script>
   <div id="toasts"></div>`;
 
-const answer = (data, ok = true) => vi.fn(async () => ({ ok, status: ok ? 200 : 500, json: async () => data }));
+const reply = (data, ok = true) => ({ ok, status: ok ? 200 : 500, json: async () => data });
+const answer = (data, ok = true) => vi.fn(async () => reply(data, ok));
 
-async function load(html = page(), fetch = answer({}), scripts = ['app.js', 'range.js']) {
+async function load(html = page(), fetch = answer({}), scripts = ['theme.js', 'app.js', 'range.js']) {
   vi.stubGlobal('fetch', fetch);
   await loadScripts(scripts, html);
   return fetch;
@@ -91,7 +91,7 @@ describe('the mode switch', () => {
   });
 
   it('works without storage', async () => {
-    vi.stubGlobal('localStorage', { getItem() { throw new Error('blocked'); }, setItem() { throw new Error('blocked'); }, clear() {} });
+    blockStorage();
     await load();
     expect(mode()).toBe('live');
     document.querySelector('[data-range-mode="forms"]').click();
@@ -111,7 +111,7 @@ describe('forms mode', () => {
 
 describe('live fire', () => {
   it('posts the form with its button and plays the pull shot by shot', async () => {
-    const after = state({ weapon: { ammo: 4, max_ammo: 7, pellets: 1, reload_seconds: 2 }, dummy: { health: 100, max_health: 200, destroyed: false },
+    const after = state({ weapon: { ammo: 4, max_ammo: 7 }, dummy: { health: 100, max_health: 200, destroyed: false },
       pulls: 1, last_pull: pull('+*-', [[40, 160, 1], [60, 100, 1], [0, 100, 0]]) });
     const fetch = await load(page(), answer({ html: panels({ ammo: 4, health: 100 }), state: after, message: null }));
     const event = await submit('fire');
@@ -122,16 +122,16 @@ describe('live fire', () => {
       .toEqual(['POST', 'application/json', '1', '5']);
 
     expect(document.querySelector('.reticle').classList.contains('firing')).toBe(true);
-    expect([text('health'), text('ammo')]).toEqual(['160', '6/7']);
+    expect([text('health'), text('ammo')]).toEqual(['160', '6']);
     expect(document.querySelectorAll('.pips .on')).toHaveLength(6);
     expect(document.querySelector('.impact.hit')).not.toBeNull();
     expect(document.querySelector('.float').textContent).toBe('-40');
     await vi.advanceTimersByTimeAsync(170);
-    expect([text('health'), text('ammo')]).toEqual(['100', '5/7']);
+    expect([text('health'), text('ammo')]).toEqual(['100', '5']);
     expect(document.querySelector('.impact.crit')).not.toBeNull();
     expect(document.querySelector('.float.crit').textContent).toBe('-60');
     await vi.advanceTimersByTimeAsync(170);
-    expect([text('health'), text('ammo')]).toEqual(['100', '4/7']);
+    expect([text('health'), text('ammo')]).toEqual(['100', '4']);
     expect(document.querySelector('.impact.miss')).not.toBeNull();
     expect(document.querySelectorAll('.float')).toHaveLength(2);
     expect(document.querySelector('.meter.health .meter-fill').style.width).toBe('50%');
@@ -150,13 +150,33 @@ describe('live fire', () => {
     expect(document.querySelector('.dummy').classList.contains('destroyed')).toBe(true);
   });
 
+  it('stops a replay that is still running when the next action brings newer panels', async () => {
+    const toppled = state({ weapon: { ammo: 4, max_ammo: 7 }, dummy: { health: 0, max_health: 200, destroyed: true },
+      pulls: 1, last_pull: pull('+++', [[60, 140, 1], [60, 80, 1], [80, 0, 1]]) });
+    const replaced = state({ weapon: { ammo: 4, max_ammo: 7 }, pulls: 1 });
+    const fetch = vi.fn()
+      .mockResolvedValueOnce(reply({ html: panels({ ammo: 4, health: 0, destroyed: true }), state: toppled, message: null }))
+      .mockResolvedValueOnce(reply({ html: panels({ ammo: 4, health: 200 }), state: replaced, message: null }));
+    await load(page(), fetch);
+    await submit('fire');
+    expect([text('health'), text('ammo')]).toEqual(['140', '6']);
+    await submit('mode');
+    expect(fetch).toHaveBeenCalledTimes(2);
+    expect([text('health'), text('ammo')]).toEqual(['200', '4']);
+    await vi.advanceTimersByTimeAsync(2000);
+    expect([text('health'), text('ammo')]).toEqual(['200', '4']);
+    expect(document.querySelector('.meter.health .meter-fill').style.width).toBe('100%');
+    expect(document.querySelector('.dummy').classList.contains('destroyed')).toBe(false);
+    expect(document.querySelector('.reticle').classList.contains('firing')).toBe(false);
+  });
+
   it('plays the pull at once for people who prefer reduced motion', async () => {
-    vi.stubGlobal('matchMedia', vi.fn(() => ({ matches: true })));
+    setReducedMotion(true);
     const after = state({ weapon: { ammo: 5, max_ammo: 7 }, dummy: { health: 120, max_health: 200, destroyed: false }, pulls: 1, last_pull: pull('++', [[40, 160, 1], [40, 120, 1]]) });
     await load(page(), answer({ html: panels({ ammo: 5, health: 120 }), state: after, message: null }));
     await submit('fire');
     await vi.advanceTimersByTimeAsync(0);
-    expect([text('health'), text('ammo')]).toEqual(['120', '5/7']);
+    expect([text('health'), text('ammo')]).toEqual(['120', '5']);
   });
 
   it('copes with a lane that has no dummy on it', async () => {
@@ -206,12 +226,12 @@ describe('live fire', () => {
   });
 
   it('reloads straight away with reduced motion or no timing on the button', async () => {
-    vi.stubGlobal('matchMedia', vi.fn(() => ({ matches: true })));
+    setReducedMotion(true);
     let fetch = await load(page(), answer({ html: panels(), state: state(), message: null }));
     await submit('reload');
     expect(fetch).toHaveBeenCalledOnce();
 
-    vi.stubGlobal('matchMedia', vi.fn(() => ({ matches: false })));
+    setReducedMotion(false);
     const noTiming = panels().replace(' data-seconds="2"', '');
     fetch = await load(page(state(), noTiming), answer({ html: noTiming, state: state(), message: null }));
     await submit('reload');
@@ -237,6 +257,16 @@ describe('live fire', () => {
     expect(fetch).toHaveBeenCalledTimes(2);
   });
 
+  it('gives the reload button back when the reload request fails', async () => {
+    await load(page(), vi.fn(async () => { throw new TypeError('Failed to fetch'); }));
+    await submit('reload');
+    const button = document.querySelector('form[data-live="reload"] button');
+    expect(button.classList.contains('reloading')).toBe(true);
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(toasts()).toEqual(['The range did not answer. Try again.']);
+    expect(button.classList.contains('reloading')).toBe(false);
+  });
+
   it('treats an error status as no answer', async () => {
     await load(page(), answer({}, false));
     await submit('fire');
@@ -259,7 +289,7 @@ describe('live fire', () => {
   });
 
   it('works without the toast script', async () => {
-    const fetch = await load(page(), answer({ html: panels(), state: state(), message: 'Ammo already full. No need to reload.' }), ['range.js']);
+    const fetch = await load(page(), answer({ html: panels(), state: state(), message: 'Ammo already full. No need to reload.' }), ['theme.js', 'range.js']);
     await submit('mode');
     expect(fetch).toHaveBeenCalledOnce();
     expect(toasts()).toEqual([]);

@@ -3,27 +3,18 @@
 (() => {
   const panels = document.getElementById("range-panels");
   const stateNode = document.getElementById("range-state");
-  if (!panels || !stateNode) return;
+  if (!panels || !stateNode) {
+    return;
+  }
 
   const MODE_KEY = "range-mode";
   const SHOT_MS = 170;
   const MARK_MS = 900;
+  const { gunStore, gunMotion } = window;
   let state = JSON.parse(stateNode.textContent);
   let busy = false;
 
-  const read = () => {
-    try {
-      return localStorage.getItem(MODE_KEY);
-    } catch {
-      return null;
-    }
-  };
-  const write = (value) => {
-    try {
-      localStorage.setItem(MODE_KEY, value);
-    } catch {}
-  };
-  const mode = () => (read() === "forms" ? "forms" : "live");
+  const mode = () => (gunStore.read(MODE_KEY) === "forms" ? "forms" : "live");
   const showMode = () => {
     document.body.dataset.rangeMode = mode();
     for (const button of document.querySelectorAll("[data-range-mode]")) {
@@ -32,7 +23,7 @@
   };
   for (const button of document.querySelectorAll("[data-range-mode]")) {
     button.addEventListener("click", () => {
-      write(button.dataset.rangeMode);
+      gunStore.write(MODE_KEY, button.dataset.rangeMode);
       showMode();
     });
   }
@@ -40,39 +31,57 @@
 
   const toast = (text) => window.gunToast?.(text);
   const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
-  const bound = (name) => panels.querySelector(`[data-bind="${name}"]`);
-  const reduceMotion = () => matchMedia("(prefers-reduced-motion: reduce)").matches;
 
-  const swap = (html) => {
-    const apply = () => {
-      panels.innerHTML = html;
-    };
-    if (document.startViewTransition && !reduceMotion()) document.startViewTransition(apply);
-    else apply();
+  // The timers of the replay in progress. They are cleared before newer panels go in, so an old pull cannot
+  // draw its health, ammo or toppled dummy over them.
+  const replay = [];
+  const later = (run, ms) => {
+    replay.push(setTimeout(run, ms));
   };
+  const cancelReplay = () => {
+    for (const timer of replay.splice(0)) {
+      clearTimeout(timer);
+    }
+  };
+  const bound = (name) => panels.querySelector(`[data-bind="${name}"]`);
 
   async function post(form, submitter) {
     const body = new FormData(form);
-    if (submitter?.name) body.append(submitter.name, submitter.value);
+    if (submitter?.name) {
+      body.append(submitter.name, submitter.value);
+    }
     const response = await fetch(form.action, { method: "POST", body, headers: { Accept: "application/json" } });
-    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    if (!response.ok) {
+      throw new Error(`HTTP ${response.status}`);
+    }
     return response.json();
   }
 
+  const fill = (name, value, max) => {
+    const meter = panels.querySelector(`.meter.${name} .meter-fill`);
+    if (meter) {
+      meter.style.width = `${Math.round((value / max) * 100)}%`;
+    }
+  };
+
   const showHealth = (health, max) => {
-    const meter = panels.querySelector(".meter.health .meter-fill");
-    if (meter) meter.style.width = `${Math.round((health / max) * 100)}%`;
+    fill("health", health, max);
     const text = bound("health");
-    if (text) text.textContent = health;
+    if (text) {
+      text.textContent = health;
+    }
   };
 
   const showAmmo = (ammo, max) => {
+    fill("ammo", ammo, max);
     const text = bound("ammo");
-    if (text) text.textContent = `${ammo}/${max}`;
+    if (text) {
+      text.textContent = ammo;
+    }
     const pips = bound("pips");
-    if (pips) [...pips.children].forEach((pip, i) => pip.classList.toggle("on", i < ammo));
-    const meter = panels.querySelector(".meter.ammo .meter-fill");
-    if (meter) meter.style.width = `${Math.round((ammo / max) * 100)}%`;
+    if (pips) {
+      [...pips.children].forEach((pip, i) => pip.classList.toggle("on", i < ammo));
+    }
   };
 
   const place = (fx, mark, damage) => {
@@ -102,60 +111,83 @@
     const reticle = bound("reticle");
     const { max_health: maxHealth } = next.dummy;
     const { max_ammo: maxAmmo } = next.weapon;
-    const step = reduceMotion() ? 0 : SHOT_MS;
+    const step = gunMotion.reduced() ? 0 : SHOT_MS;
     dummy?.classList.remove("destroyed");
     showHealth(previous.dummy.health, maxHealth);
     showAmmo(previous.weapon.ammo, maxAmmo);
     reticle?.classList.add("firing");
     pull.shots.forEach(([damage, after], i) => {
-      setTimeout(() => {
-        if (fx) place(fx, pull.marks[i], damage);
+      later(() => {
+        if (fx) {
+          place(fx, pull.marks[i], damage);
+        }
         showHealth(after, maxHealth);
         showAmmo(previous.weapon.ammo - i - 1, maxAmmo);
       }, i * step);
     });
     const done = pull.shots.length * step;
-    setTimeout(() => {
+    later(() => {
       reticle?.classList.remove("firing");
-      if (next.dummy.destroyed) dummy?.classList.add("destroyed");
+      if (next.dummy.destroyed) {
+        dummy?.classList.add("destroyed");
+      }
     }, done);
   }
 
   async function reloadWithProgress(button) {
-    const seconds = button && !reduceMotion() ? Number(button.dataset.seconds) || 0 : 0;
-    if (!seconds) return;
+    const seconds = button && !gunMotion.reduced() ? Number(button.dataset.seconds) || 0 : 0;
+    if (!seconds) {
+      return;
+    }
     button.style.setProperty("--reload", `${seconds}s`);
     button.classList.add("reloading");
     await wait(seconds * 1000);
   }
 
-  panels.addEventListener("submit", async (event) => {
-    const form = event.target;
-    if (mode() !== "live" || !form.dataset.live) return;
-    event.preventDefault();
-    if (busy) return;
-    busy = true;
+  async function send(form, submitter) {
     const previous = state;
     const action = form.dataset.live;
-    try {
-      if (action === "reload") await reloadWithProgress(event.submitter);
-      const data = await post(form, event.submitter);
-      if (data.redirect) {
-        location.assign(data.redirect);
-        return;
-      }
-      state = data.state;
-      if (action === "fire" && state.pulls !== previous.pulls) {
-        panels.innerHTML = data.html;
-        play(previous, state);
-      } else {
-        swap(data.html);
-      }
-      if (data.message) toast(data.message);
-    } catch {
-      toast("The range did not answer. Try again.");
-    } finally {
-      busy = false;
+    if (action === "reload") {
+      await reloadWithProgress(submitter);
     }
+    const data = await post(form, submitter);
+    if (data.redirect) {
+      location.assign(data.redirect);
+      return;
+    }
+    state = data.state;
+    cancelReplay();
+    if (action === "fire" && state.pulls !== previous.pulls) {
+      panels.innerHTML = data.html;
+      play(previous, state);
+    } else {
+      gunMotion.transition(() => {
+        panels.innerHTML = data.html;
+      });
+    }
+    if (data.message) {
+      toast(data.message);
+    }
+  }
+
+  panels.addEventListener("submit", (event) => {
+    const form = event.target;
+    if (mode() !== "live" || !form.dataset.live) {
+      return;
+    }
+    event.preventDefault();
+    if (busy) {
+      return;
+    }
+    busy = true;
+    const { submitter } = event;
+    send(form, submitter)
+      .catch(() => {
+        submitter?.classList.remove("reloading");
+        toast("The range did not answer. Try again.");
+      })
+      .finally(() => {
+        busy = false;
+      });
   });
 })();

@@ -1,7 +1,5 @@
+import math
 import re
-import threading
-import time
-from collections import OrderedDict
 from functools import wraps
 from pathlib import Path
 
@@ -15,28 +13,25 @@ from flask import (
     render_template,
     request,
     send_from_directory,
-    session,
     url_for,
 )
 
-from gunsystem import Catalog, ReloadStyle, Target, Weapon, hit_chance
-from gunsystem.combat import compute_damage, lands
-from gunsystem.dummy import RANGES, Dummy, size_code
-from gunsystem.simulation import MAGAZINES_PER_RANGE, MAX_BULK_SHOTS, MagazineResult, balance_runs, combine, run_bulk
+from gunsystem import Catalog, ReloadStyle, Target, Weapon, damage_at, hit_chance
+from gunsystem.dummy import RANGES, Dummy
+from gunsystem.simulation import combine, run_magazines
 from gunsystem.target import SIZES
-from gunsystem.util import to_int
-from webapp.range_session import RangeSession
+from webapp import progress
+from webapp.balance import METRICS, BalanceReport, BalanceReports
+from webapp.range_session import DUMMY_HEIGHTS, RangeSession
 
 bp = Blueprint("main", __name__)
 
 RESULTS_PER_PAGE = 50
-# Balance results are kept for this many accounts, dropping the one that ran a report longest ago.
-MAX_BALANCE_RESULTS = 20
-BALANCE_METRICS = {"accuracy": "Accuracy", "destroyed": "Dummies destroyed", "damage": "Damage"}
+MAX_BULK_SHOTS = 1000
+MID_ACCURACY = 50
+HIGH_ACCURACY = 80
 THEMES = {"range": "Range", "cyberpunk": "Cyberpunk", "dark": "Dark", "light": "Light"}
 COVERAGE_DIR = Path(__file__).resolve().parent.parent / "coverage"
-# A balance run takes a few seconds of CPU, so only one runs at a time.
-_balance_lock = threading.Lock()
 
 
 def _stat_max() -> dict[str, int]:
@@ -71,24 +66,19 @@ def slug(name: str) -> str:
 
 
 @bp.app_template_filter("chance_class")
-def chance_class(percent: float) -> str:
-    if percent <= 0:
+def chance_class(accuracy: float) -> str:
+    if accuracy <= 0:
         return "acc-zero"
-    if percent < 50:
+    if accuracy < MID_ACCURACY:
         return "acc-low"
-    if percent < 80:
+    if accuracy < HIGH_ACCURACY:
         return "acc-mid"
     return "acc-high"
 
 
-@bp.app_template_filter("accuracy_class")
-def accuracy_class(result: MagazineResult) -> str:
-    return chance_class(result.accuracy)
-
-
 def _weapon_or_404(name: str) -> Weapon:
     try:
-        return Catalog.create(name)
+        return Catalog.get(name)
     except KeyError:
         abort(404)
 
@@ -96,26 +86,17 @@ def _weapon_or_404(name: str) -> Weapon:
 def _balance_owner() -> str | None:
     """Whose balance results to use: the logged-in portfolio account, or one shared slot when portfolio login is
     off. None when portfolio login is on but nobody is logged in."""
-    if not current_app.extensions.get("portfolio_login"):
+    if not current_app.config["PORTFOLIO_LOGIN"]:
         return "local"
-    return session.get("portfolio_sub")
+    return progress.current().account
 
 
-def _balance_results() -> OrderedDict:
-    return current_app.extensions.setdefault("balance_results", OrderedDict())
+def _balance_reports() -> BalanceReports:
+    return current_app.extensions["balance_reports"]
 
 
-def _stored_balance() -> dict | None:
-    owner = _balance_owner()
-    return _balance_results().get(owner) if owner else None
-
-
-def _keep_balance(owner: str, report: dict) -> None:
-    results = _balance_results()
-    results[owner] = report
-    results.move_to_end(owner)
-    while len(results) > MAX_BALANCE_RESULTS:
-        results.popitem(last=False)
+def _balance_report() -> BalanceReport | None:
+    return _balance_reports().latest(_balance_owner())
 
 
 def _balance_args() -> dict:
@@ -123,9 +104,12 @@ def _balance_args() -> dict:
     return {key: request.args[key] for key in ("size", "metric") if key in request.args}
 
 
+def _size_code(value) -> str:
+    return value if value in SIZES else "m"
+
+
 def _distance(value) -> int:
-    distance = to_int(value, RANGES[0])
-    return distance if distance in RANGES else RANGES[0]
+    return value if value in RANGES else RANGES[0]
 
 
 def _wants_json() -> bool:
@@ -136,7 +120,7 @@ def _wants_json() -> bool:
 def menu():
     return render_template(
         "menu.html",
-        destroyed=session.get("destroyed", 0),
+        destroyed=progress.current().destroyed,
         gun_count=len(Catalog.names()),
         class_count=len(Catalog.by_class()),
     )
@@ -158,18 +142,6 @@ def armory_category(category: str):
     return render_template("armory_category.html", category=category, groups=Catalog.by_class(category))
 
 
-def _hit_damage(weapon: Weapon, distance: int) -> int:
-    """What a hit does on average at this distance: the banded damage, and for a shotgun the share of pellets that
-    land. Nothing past max range."""
-    if distance > weapon.max_range:
-        return 0
-    damage = compute_damage(distance, weapon.range_m, weapon.max_range, weapon.damage)
-    if weapon.pellets == 1:
-        return damage
-    per_pellet = sum(lands(roll, weapon, Target(distance)) for roll in range(1, 101)) / 100
-    return round(damage * per_pellet)
-
-
 @bp.get("/armory/weapon/<name>")
 def weapon_detail(name: str):
     weapon = _weapon_or_404(name)
@@ -177,25 +149,27 @@ def weapon_detail(name: str):
         "weapon.html",
         weapon=weapon,
         chances=[(distance, round(hit_chance(weapon, Target(distance)) * 100)) for distance in RANGES],
-        damages=[(distance, _hit_damage(weapon, distance)) for distance in RANGES],
+        damages=[(distance, damage_at(weapon, distance)) for distance in RANGES],
     )
 
 
-def _range_context(rs: RangeSession) -> dict:
-    step = rs.reload_step()
-    return {
-        "rs": rs,
-        "weapon": rs.weapon,
-        "dummy": rs.dummy,
-        "dummy_height": rs.dummy_height(),
-        "dummy_far": rs.dummy_far(),
-        "reload_label": step.label if step else None,
-        "hit_chance": rs.hit_chance(),
-        "log": rs.state["log"],
-        "destroyed": session.get("destroyed", 0),
-        "sizes": SIZES,
-        "ranges": RANGES,
-    }
+def _load_range() -> RangeSession | None:
+    """The browser's range session. A saved range that no longer loads is thrown away."""
+    state = progress.current().range_state
+    if not state:
+        return None
+    range_session = RangeSession.from_state(state)
+    if range_session is None:
+        progress.current().save_range(None)
+    return range_session
+
+
+def _save_range(range_session: RangeSession) -> None:
+    progress.current().save_range(range_session.to_state(), range_session.dummies_destroyed)
+
+
+def _range_context(range_session: RangeSession) -> dict:
+    return {**range_session.view(), "destroyed": progress.current().destroyed, "sizes": SIZES, "ranges": RANGES}
 
 
 def _to_setup():
@@ -211,14 +185,14 @@ def range_action(view):
 
     @wraps(view)
     def wrapper():
-        range_session = RangeSession.load()
+        range_session = _load_range()
         if range_session is None:
             return _to_setup()
         message = view(range_session)
-        range_session.save()
+        _save_range(range_session)
         if _wants_json():
             html = render_template("_range_panels.html", **_range_context(range_session))
-            return jsonify(html=html, state=range_session.to_dict(), message=message)
+            return jsonify(html=html, state=range_session.live_state(), message=message)
         if message:
             flash(message)
         return redirect(url_for(".range_view"))
@@ -228,97 +202,86 @@ def range_action(view):
 
 @bp.get("/range")
 def range_view():
-    range_session = RangeSession.load()
-    if range_session is None:
-        return redirect(url_for(".range_setup"))
-    return render_template("range.html", **_range_context(range_session), state=range_session.to_dict())
-
-
-@bp.get("/range/state")
-def range_state():
-    range_session = RangeSession.load()
+    range_session = _load_range()
     if range_session is None:
         return _to_setup()
-    return jsonify(range_session.to_dict())
+    return render_template("range.html", **_range_context(range_session), state=range_session.live_state())
 
 
-@bp.route("/range/setup", methods=["GET", "POST"])
+@bp.get("/range/setup")
 def range_setup():
-    if request.method == "POST":
-        weapon = _weapon_or_404(request.form.get("weapon", ""))
-        size = size_code(request.form.get("size"))
-        RangeSession.start(weapon.name, size, _distance(request.form.get("distance"))).save()
-        return redirect(url_for(".range_view"))
-
-    current = RangeSession.load()
+    current = _load_range()
+    shown = current.view() if current else None
     return render_template(
         "range_setup.html",
         groups=Catalog.by_class(),
-        selected=request.args.get("weapon") or (current.weapon.name if current else None),
-        size=current.dummy.size if current else "m",
-        distance=current.dummy.distance if current else RANGES[0],
+        selected=request.args.get("weapon") or (shown["weapon"].name if shown else None),
+        size=shown["dummy"]["size"] if shown else "m",
+        distance=shown["dummy"]["distance"] if shown else RANGES[0],
         sizes=SIZES,
+        heights=DUMMY_HEIGHTS,
         ranges=RANGES,
         switching=False,
     )
 
 
-@bp.route("/range/weapon", methods=["GET", "POST"])
+@bp.post("/range/setup")
+def range_enter():
+    weapon = _weapon_or_404(request.form.get("weapon", ""))
+    size = _size_code(request.form.get("size"))
+    _save_range(RangeSession.enter(weapon, size, _distance(request.form.get("distance", type=int))))
+    return redirect(url_for(".range_view"))
+
+
+@bp.get("/range/weapon")
 def range_weapon():
-    range_session = RangeSession.load()
+    range_session = _load_range()
     if range_session is None:
-        return redirect(url_for(".range_setup"))
-    if request.method == "POST":
-        weapon = _weapon_or_404(request.form.get("weapon", ""))
-        range_session.equip(weapon.name)
-        range_session.save()
-        flash(f"Switched to the {weapon.name}.")
-        return redirect(url_for(".range_view"))
+        return _to_setup()
     return render_template(
-        "range_setup.html", groups=Catalog.by_class(), selected=range_session.weapon.name, switching=True
+        "range_setup.html", groups=Catalog.by_class(), selected=range_session.view()["weapon"].name, switching=True
     )
+
+
+@bp.post("/range/weapon")
+@range_action
+def range_equip(range_session: RangeSession):
+    return range_session.equip(_weapon_or_404(request.form.get("weapon", "")))
 
 
 @bp.post("/range/fire")
 @range_action
-def range_fire(rs: RangeSession):
-    return rs.fire(to_int(request.form.get("rounds"), 1))
+def range_fire(range_session: RangeSession):
+    return range_session.fire(request.form.get("rounds", 1, type=int), current_app.config["DICE"])
 
 
 @bp.post("/range/mode")
 @range_action
-def range_mode(rs: RangeSession):
-    if rs.set_fire_mode(request.form.get("mode", "")):
-        return "Fire mode is now " + rs.fire_mode.display_name
-    return "That fire mode is not available on this weapon."
+def range_mode(range_session: RangeSession):
+    return range_session.set_fire_mode(request.form.get("mode", ""))
 
 
 @bp.post("/range/distance")
 @range_action
-def range_distance(rs: RangeSession):
-    rs.dummy.distance = _distance(request.form.get("distance"))
-    return f"Dummy has been set to range of {rs.dummy.distance}"
+def range_distance(range_session: RangeSession):
+    return range_session.move_dummy(_distance(request.form.get("distance", type=int)))
 
 
 @bp.post("/range/reload")
 @range_action
-def range_reload(rs: RangeSession):
-    return rs.reload()
+def range_reload(range_session: RangeSession):
+    return range_session.reload()
 
 
 @bp.post("/range/dummy")
 @range_action
-def range_new_dummy(rs: RangeSession):
-    if not rs.dummy.is_destroyed():
-        return "Finish off the current dummy first."
-    rs.new_dummy(size_code(request.form.get("size")))
-    return f"New {rs.dummy.size_label.lower()} dummy set up at {rs.dummy.distance} m."
+def range_new_dummy(range_session: RangeSession):
+    return range_session.new_dummy(_size_code(request.form.get("size")))
 
 
 @bp.post("/range/leave")
 def range_leave():
-    session.pop("range", None)
-    session["saved_at"] = time.time()
+    progress.current().save_range(None)
     return redirect(url_for(".menu"))
 
 
@@ -334,15 +297,15 @@ def bulk_form(name: str):
     modes = {mode.value: mode for mode in weapon.fire_modes}
     max_magazines = max(1, MAX_BULK_SHOTS // weapon.max_ammo)
     values = {
-        "magazines": min(max(to_int(args.get("magazines"), 1), 1), max_magazines),
-        "size": size_code(args.get("size")),
-        "distance": _distance(args.get("distance")),
+        "magazines": min(max(args.get("magazines", 1, type=int), 1), max_magazines),
+        "size": _size_code(args.get("size")),
+        "distance": _distance(args.get("distance", type=int)),
         "mode": modes.get(args.get("mode"), weapon.fire_modes[0]),
     }
     report = None
     if "magazines" in args:
-        dummy = Dummy(values["size"], values["distance"])
-        magazines = run_bulk(weapon, values["magazines"] * weapon.max_ammo, dummy, values["mode"])
+        dummy = Dummy(values["distance"], values["size"])
+        magazines = run_magazines(weapon, values["magazines"], dummy, values["mode"], current_app.config["DICE"])
         report = {"magazines": magazines, "totals": combine(magazines)}
     return render_template(
         "bulk_form.html",
@@ -358,20 +321,21 @@ def bulk_form(name: str):
 
 @bp.get("/balance")
 def balance():
-    report = _stored_balance()
-    size = size_code(request.args.get("size"))
-    metric = request.args.get("metric") if request.args.get("metric") in BALANCE_METRICS else "accuracy"
-    rows = [row for row in report["rows"] if row["size"] == size] if report else None
+    report = _balance_report()
+    size = _size_code(request.args.get("size"))
+    metric = request.args.get("metric")
     return render_template(
         "balance.html",
         run=report,
-        rows=rows,
+        rows=report.table(size) if report else None,
         size=size,
-        metric=metric,
+        metric=metric if metric in METRICS else "accuracy",
         sizes=SIZES,
-        metrics=BALANCE_METRICS,
+        metrics=METRICS,
         ranges=RANGES,
-        magazines=MAGAZINES_PER_RANGE,
+        mid_accuracy=MID_ACCURACY,
+        high_accuracy=HIGH_ACCURACY,
+        magazines=current_app.config["BALANCE_MAGAZINES"],
         can_run=_balance_owner() is not None,
     )
 
@@ -381,83 +345,41 @@ def balance_run():
     owner = _balance_owner()
     if owner is None:
         flash("Log in with your portfolio account to run a balance report.")
-        return redirect(url_for(".balance", **_balance_args()))
-    if not _balance_lock.acquire(blocking=False):
+    elif _balance_reports().run(owner, current_app.config["BALANCE_MAGAZINES"], current_app.config["DICE"]):
+        flash("Report finished.")
+    else:
         flash("Another balance report is running. Try again in a few seconds.")
-        return redirect(url_for(".balance", **_balance_args()))
-    try:
-        report = _balance_report()
-    finally:
-        _balance_lock.release()
-    _keep_balance(owner, report)
-    flash("Report finished.")
     return redirect(url_for(".balance", **_balance_args()))
-
-
-def _balance_report() -> dict:
-    started = time.perf_counter()
-    rows = []
-    for weapon, fire_mode, size, ranges in balance_runs():
-        rows.append(
-            {
-                "group": weapon.weapon_type.class_name,
-                "weapon": weapon.name,
-                "mode": fire_mode.display_name,
-                "size": size,
-                "ranges": [
-                    {"distance": distance, "magazines": magazines, "total": combine(magazines)}
-                    for distance, magazines in ranges
-                ],
-            }
-        )
-    return {
-        "rows": rows,
-        "finished": time.strftime("%H:%M:%S"),
-        "seconds": round(time.perf_counter() - started, 1),
-    }
 
 
 @bp.get("/balance/results")
 def balance_results():
-    report = _stored_balance()
+    report = _balance_report()
+    if report is None:
+        return render_template("balance_results.html", run=None)
     args = request.args
-    distance = to_int(args.get("range"), None)
+    distance = args.get("range", type=int)
     filters = {
         "weapon": args.get("weapon") if args.get("weapon") in Catalog.names() else None,
         "range": distance if distance in RANGES else None,
         "size": args.get("size") if args.get("size") in SIZES else None,
     }
-    entries = []
-    if report:
-        entries = [
-            {**{key: row[key] for key in ("group", "weapon", "mode", "size")}, **cell}
-            for row in report["rows"]
-            if filters["weapon"] in (None, row["weapon"]) and filters["size"] in (None, row["size"])
-            for cell in row["ranges"]
-            if filters["range"] in (None, cell["distance"])
-        ]
-
-    with_hits = [e for e in entries if e["total"].hits]
-    pages = max(1, -(-len(entries) // RESULTS_PER_PAGE))
-    page = min(max(to_int(args.get("page"), 1), 1), pages)
+    found = report.results(filters["weapon"], filters["range"], filters["size"])
+    pages = max(1, math.ceil(len(found.cells) / RESULTS_PER_PAGE))
+    page = min(max(args.get("page", 1, type=int), 1), pages)
     start = (page - 1) * RESULTS_PER_PAGE
     return render_template(
         "balance_results.html",
         run=report,
         filters=filters,
-        summary=combine([e["total"] for e in entries]),
-        count=len(entries),
-        best=max(with_hits, key=lambda e: e["total"].accuracy, default=None),
-        worst=min(with_hits, key=lambda e: e["total"].accuracy, default=None),
-        no_hits=len(entries) - len(with_hits),
-        page_entries=entries[start : start + RESULTS_PER_PAGE],
+        found=found,
+        page_cells=found.cells[start : start + RESULTS_PER_PAGE],
         start=start,
         page=page,
         pages=pages,
         groups=Catalog.by_class(),
         sizes=SIZES,
         ranges=RANGES,
-        magazines=MAGAZINES_PER_RANGE,
     )
 
 

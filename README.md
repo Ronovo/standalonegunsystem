@@ -36,26 +36,30 @@ Simple weapons system built in Python. The `gunsystem` library can be imported i
 ### Log in with a portfolio account
   - The range and destroyed count are kept in the browser for 30 days
   - With `PORTFOLIO_SSO_URL` (the portfolio's address) and `PORTFOLIO_SSO_PUBLIC_KEY` (printed by the portfolio's `python sso.py`) set, the top bar offers to log in with a portfolio account. It reads **Log in as** and the portfolio username when this browser is logged in to the portfolio
-  - While logged in, that progress is also kept for the portfolio account in `DATA_DIR` (`data` in the folder you run from, `/app/data` in the container, so add a volume there). Logging in on another browser takes whichever range is newer and the higher destroyed count
-  - When a different account logs in on the same browser, the progress kept there for the last account stays with that account instead of joining the new one. Range played after logging out belongs to nobody, and joins whichever account logs in next
+  - While logged in, that progress is also kept for the portfolio account in `DATA_DIR` (`data` in the folder you run from, `/app/data` in the container, so add a volume there). Every dummy destroyed is added to the account's count, whichever browser it was destroyed on. Logging in on another browser takes whichever range is newer
+  - Logging out clears the range and destroyed count from the browser. They stay with the account and come back at the next login. Logging in as a different account without logging out first does the same, so one account's progress never joins another's
+  - Range played and dummies destroyed while logged out belong to nobody, and are added to whichever account logs in next
 
 ## Using as a library
 From the repo (or with `gunsystem/` on your Python path):
 
 ```python
-from gunsystem import Catalog, Target, resolve_shot
+from gunsystem import Catalog, HeldWeapon, Target, resolve_shot
 
-gun = Catalog.create("M1911")
-gun.reload()
-result = resolve_shot(gun, Target(distance=100, size="m"))
+held = HeldWeapon(Catalog.get("M1911"))
+held.reload()
+result = resolve_shot(held, Target(distance=100, size="m"))
 ```
+
+`Catalog.get` gives the weapon: its stats, which never change. A `HeldWeapon` is one player's copy of it, with its
+own ammo. It starts unloaded, so load it before firing.
 
 `result` has `hit`, `damage`, `critical`, `pellets_hit` (pellets that landed, 1 for anything but a shotgun),
 `remaining_ammo`, and `fired` (False when the weapon was empty). `Target` also takes `cover` ("none", "light" or
-"heavy") and `moving`. `hit_chance(gun, target)` gives the odds of a hit before you fire, from the same rules.
+"heavy") and `moving`. `hit_chance(weapon, target)` gives the odds of a hit before you fire, from the same rules.
 
-`gunsystem.dummy` (practice dummies and their sizes) and `gunsystem.simulation` (magazine runs and the balance
-report) are what the web app builds on.
+`gunsystem.dummy` (practice dummies and the lane distances) and `gunsystem.simulation` (trigger pulls and magazine
+runs) are what the web app builds on.
 
 ## Tests
 From the repo root, with the web and test extras installed (`pip install -e ".[web,test]"`):
@@ -133,7 +137,7 @@ each pull starts a new string just as it does on the range.
         - Each Type of Dummy
         - Every Range listed in the Range Menu
         - For Each Firing Mode (Single, 3 Round, Auto)
-- 26 Guns, with 6 different weapon types! (See List Below!)
+- 26 Guns, with 6 different weapon classes! (See List Below!)
 
 ## Future Updates
 - More Guns!!!!

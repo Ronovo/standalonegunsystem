@@ -63,35 +63,20 @@ class WeaponType:
     crit_chance: int = 2
 
 
+@dataclass(frozen=True)
 class Weapon:
-    def __init__(
-        self,
-        name: str,
-        max_ammo: int,
-        damage: int,
-        range_m: int,
-        max_range: int,
-        base_accuracy: int,
-        weapon_type: WeaponType,
-        fire_modes: tuple[FireMode, ...],
-        rpm: int,
-        reload_seconds: float,
-        reload_style: ReloadStyle = ReloadStyle.MAGAZINE,
-        pellets: int = 1,
-    ):
-        self.name = name
-        self.max_ammo = max_ammo
-        self.current_ammo = 0
-        self.damage = damage
-        self.range_m = range_m
-        self.max_range = max_range
-        self.base_accuracy = base_accuracy
-        self.weapon_type = weapon_type
-        self.fire_modes = fire_modes
-        self.rpm = rpm
-        self.reload_seconds = reload_seconds
-        self.reload_style = reload_style
-        self.pellets = pellets
+    name: str
+    max_ammo: int
+    damage: int
+    range_m: int
+    max_range: int
+    base_accuracy: int
+    weapon_type: WeaponType
+    fire_modes: tuple[FireMode, ...]
+    reload_style: ReloadStyle
+    rpm: int
+    reload_seconds: float
+    pellets: int = 1
 
     @property
     def rounds_per_pull(self) -> int:
@@ -111,59 +96,55 @@ class Weapon:
         each = "shell" if self.reload_style is ReloadStyle.SHELL else "round"
         return f"{self.reload_seconds:g} s per {each} ({self.full_reload_seconds:g} s from empty)"
 
-    def reload(self) -> None:
-        self.current_ammo = self.max_ammo
-
-    def load_round(self) -> bool:
-        if self.current_ammo >= self.max_ammo:
-            return False
-        self.current_ammo += 1
-        return True
-
-    def unload(self) -> None:
-        self.current_ammo = 0
-
-    def next_reload_step(self, loading: bool = False) -> ReloadStep | None:
-        """The next reload action: None when full, EMPTY when a revolver still holding rounds has to be emptied
-        before loading. `loading` is True once a reload has started."""
-        if self.current_ammo == self.max_ammo:
-            return None
-        if self.reload_style is ReloadStyle.REVOLVER and self.current_ammo > 0 and not loading:
-            return ReloadStep.EMPTY
-        return LOADING_STEPS[self.reload_style]
-
-    def take_reload_step(self, step: ReloadStep) -> str:
-        """Empties the cylinder, loads a whole magazine, or loads one shell or round. Returns what happened."""
-        if step is ReloadStep.EMPTY:
-            self.unload()
-            return "Gun unloaded. Load rounds one at a time."
-        if step is ReloadStep.MAGAZINE:
-            self.reload()
-            return "Weapon is reloaded!"
-        self.load_round()
-        noun = "shell" if step is ReloadStep.SHELL else "bullet"
-        return f"One {noun} loaded. {self.max_ammo - self.current_ammo} remaining."
-
-    def fire_shot(self) -> bool:
-        if self.current_ammo <= 0:
-            return False
-        self.current_ammo -= 1
-        return True
-
     def fire_mode_names(self) -> str:
         return ", ".join(mode.display_name for mode in self.fire_modes)
 
-    def describe(self, include_ammo: bool = False) -> str:
-        lines = [
-            f"Max Ammo: {self.max_ammo} | Damage: {self.damage}",
-            f"Base Range (In Meters): {self.range_m} | Base Accuracy: {self.base_accuracy}",
-            f"Max Range (In Meters): {self.max_range}",
-            f"Rate of Fire: {self.rpm} rpm | Reload: {self.reload_label}",
-            f"Class: {self.weapon_type.class_name} | Weapon Type: {self.weapon_type.category}",
-            f"Fire Modes : {self.fire_mode_names()}",
-        ]
-        if self.pellets > 1:
-            lines.append(f"Pellets Per Shell: {self.pellets}")
-        if include_ammo:
-            lines.append(f"Current Ammo : {self.current_ammo}")
-        return "\n".join(lines)
+
+class HeldWeapon:
+    """One player's copy of a weapon: its ammo and whether a reload is under way. It starts unloaded."""
+
+    def __init__(self, weapon: Weapon, ammo: int = 0, loading: bool = False):
+        self.weapon = weapon
+        self.ammo = ammo
+        self.loading = loading
+
+    def reload(self) -> None:
+        self.ammo = self.weapon.max_ammo
+        self.loading = False
+
+    def load_round(self) -> bool:
+        if self.ammo >= self.weapon.max_ammo:
+            return False
+        self.ammo += 1
+        return True
+
+    def unload(self) -> None:
+        self.ammo = 0
+
+    def next_reload_step(self) -> ReloadStep | None:
+        """The next reload action: None when full, EMPTY when a revolver still holding rounds has to be emptied
+        before loading."""
+        if self.ammo == self.weapon.max_ammo:
+            return None
+        if self.weapon.reload_style is ReloadStyle.REVOLVER and self.ammo > 0 and not self.loading:
+            return ReloadStep.EMPTY
+        return LOADING_STEPS[self.weapon.reload_style]
+
+    def take_reload_step(self, step: ReloadStep) -> None:
+        """Empties the cylinder, loads a whole magazine, or loads one shell or round."""
+        if step is ReloadStep.MAGAZINE:
+            self.reload()
+            return
+        if step is ReloadStep.EMPTY:
+            self.unload()
+        else:
+            self.load_round()
+        self.loading = self.ammo < self.weapon.max_ammo
+
+    def fire_shot(self) -> bool:
+        """Spends a round if one is loaded. Firing ends a reload that was under way."""
+        if self.ammo <= 0:
+            return False
+        self.ammo -= 1
+        self.loading = False
+        return True

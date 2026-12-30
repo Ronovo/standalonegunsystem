@@ -1,61 +1,39 @@
-import json
 import os
 
-from flask import Flask, flash, g, redirect, session, url_for
+from flask import Flask, flash, redirect, url_for
 
 from ronovo_portfolio_auth import portfolio_sso, web_session
 
+from gunsystem import Dice
+from webapp import progress
+from webapp.balance import MAGAZINES_PER_RANGE, BalanceReports
 from webapp.players import Players
-
-PROGRESS_KEYS = ("range", "destroyed")
+from webapp.views import bp
 
 
 def create_app(config: dict | None = None) -> Flask:
     app = Flask(__name__)
     app.config["DATA_DIR"] = os.environ.get("DATA_DIR", "data")
+    app.config["DICE"] = Dice()
+    app.config["BALANCE_MAGAZINES"] = MAGAZINES_PER_RANGE
     if config:
         app.config.update(config)
+    app.config["PORTFOLIO_LOGIN"] = portfolio_sso.enabled()
+    app.extensions["balance_reports"] = BalanceReports()
     web_session.configure(app, "gunsystem", app.config["DATA_DIR"])
-
-    from webapp.views import bp
-
     app.register_blueprint(bp)
-    if portfolio_sso.enabled():
+    if app.config["PORTFOLIO_LOGIN"]:
         add_portfolio_login(app)
     return app
 
 
 def add_portfolio_login(app: Flask) -> None:
-    """The range and destroyed count live in the browser's session cookie. While logged in with a portfolio
-    account they are also kept for it; logging in on another browser takes whichever range is newer and the
-    higher destroyed count."""
-    app.extensions["portfolio_login"] = True
+    """Adds the portfolio login and logout routes, and the database the accounts' progress is kept in."""
     os.makedirs(app.config["DATA_DIR"], exist_ok=True)
-    players = Players(os.path.join(app.config["DATA_DIR"], "players.db"))
-
-    def progress():
-        return {key: session.get(key) for key in PROGRESS_KEYS}
+    app.extensions["players"] = Players(os.path.join(app.config["DATA_DIR"], "players.db"))
 
     def portfolio_login(account):
-        # Progress this browser kept for a different account stays with that account instead of being
-        # saved into this one. Progress made before any login has no owner and joins this account.
-        if session.get("progress_owner", account["sub"]) != account["sub"]:
-            for key in (*PROGRESS_KEYS, "saved_at"):
-                session.pop(key, None)
-        session["progress_owner"] = account["sub"]
-        stored = players.load(account["sub"])
-        if stored:
-            saved, saved_at = stored
-            if saved_at > session.get("saved_at", 0):
-                session.pop("range", None)
-                if saved.get("range"):
-                    session["range"] = saved["range"]
-                session["saved_at"] = saved_at
-            session["destroyed"] = max(session.get("destroyed", 0), saved.get("destroyed") or 0)
-        session.permanent = True
-        session["portfolio_sub"] = account["sub"]
-        session["portfolio_user"] = account["username"]
-        players.store(account["sub"], progress(), session.get("saved_at", 0))
+        progress.current().log_in(account["sub"], account["username"])
         return redirect(url_for("main.menu"))
 
     def portfolio_error(reason):
@@ -66,29 +44,9 @@ def add_portfolio_login(app: Flask) -> None:
 
     @app.post("/logout")
     def logout():
-        session.pop("portfolio_sub", None)
-        session.pop("portfolio_user", None)
+        progress.current().log_out()
         return redirect(url_for("main.menu"))
 
     @app.context_processor
     def inject_portfolio():
-        return {"portfolio": True, "portfolio_url": portfolio_sso.portfolio_url()}
-
-    # Kept as JSON because the range is changed in place, so a plain copy would change along with it.
-    def progress_snapshot():
-        return json.dumps(progress(), sort_keys=True)
-
-    @app.before_request
-    def note_progress():
-        g.progress = progress_snapshot()
-
-    # Only requests that changed the range or destroyed count write the account's copy. Progress changed while
-    # logged out has no owner any more, so it joins whichever account logs in next.
-    @app.after_request
-    def save_progress(response):
-        if progress_snapshot() != g.get("progress"):
-            if session.get("portfolio_sub"):
-                players.store(session["portfolio_sub"], progress(), session.get("saved_at", 0))
-            else:
-                session.pop("progress_owner", None)
-        return response
+        return {"portfolio_url": portfolio_sso.portfolio_url(), "portfolio_user": progress.current().username}

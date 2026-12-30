@@ -1,24 +1,28 @@
+from dataclasses import dataclass, field
+
 from gunsystem.target import SIZES, Target
 
 RANGES = (50, 100, 150, 200, 300, 400, 500)
 
 
-def size_code(value) -> str:
-    """value when it is a size code, else "m"."""
-    return value if value in SIZES else "m"
-
-
+@dataclass
 class Dummy(Target):
-    def __init__(self, size: str = "m", distance: int = RANGES[0]):
-        super().__init__(distance, size)
-        self.max_health = self.health = SIZES[size].health
+    health: int = field(init=False)
+
+    def __post_init__(self) -> None:
+        super().__post_init__()
+        self.health = self.max_health
+
+    @property
+    def max_health(self) -> int:
+        return SIZES[self.size].health
 
     @property
     def size_label(self) -> str:
         return SIZES[self.size].label
 
     def take_damage(self, damage: int) -> None:
-        self.health -= damage
+        self.health = max(self.health - damage, 0)
 
     def reset_health(self) -> None:
         self.health = self.max_health

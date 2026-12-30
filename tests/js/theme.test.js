@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
-import { loadScripts, trackListeners } from './helpers.js';
+import { blockStorage, loadScripts, setReducedMotion, trackListeners } from './helpers.js';
 
 trackListeners();
 
@@ -45,7 +45,7 @@ describe('on load', () => {
   });
 
   it('still applies a theme when storage is blocked', async () => {
-    vi.stubGlobal('localStorage', { getItem() { throw new Error('blocked'); }, setItem() { throw new Error('blocked'); } });
+    blockStorage();
     await load();
     expect(theme()).toBe('range');
     pick('light');
@@ -62,7 +62,7 @@ describe('picking a theme', () => {
 
   it('wipes in from the picker when the browser can animate the change', async () => {
     await load();
-    vi.stubGlobal('matchMedia', vi.fn(() => ({ matches: false })));
+    setReducedMotion(false);
     document.startViewTransition = vi.fn((change) => change());
     select().getBoundingClientRect = () => ({ left: 100, top: 10, width: 40, height: 20 });
     pick('cyberpunk');
@@ -74,7 +74,7 @@ describe('picking a theme', () => {
 
   it('wipes from the top when set by a script', async () => {
     await load();
-    vi.stubGlobal('matchMedia', vi.fn(() => ({ matches: false })));
+    setReducedMotion(false);
     document.startViewTransition = vi.fn((change) => change());
     window.gunTheme.set('light');
     expect([theme(), document.documentElement.style.getPropertyValue('--wipe-x')]).toEqual(['light', '']);
@@ -82,7 +82,7 @@ describe('picking a theme', () => {
 
   it('switches without animating for people who prefer reduced motion', async () => {
     await load();
-    vi.stubGlobal('matchMedia', vi.fn(() => ({ matches: true })));
+    setReducedMotion(true);
     document.startViewTransition = vi.fn();
     pick('cyberpunk');
     expect(document.startViewTransition).not.toHaveBeenCalled();

@@ -5,14 +5,13 @@ from dataclasses import dataclass
 class Size:
     label: str
     to_hit: float  # Multiplies the to-hit roll, so above 1 is harder to hit
-    health: int  # A dummy's health
-    height: int  # A dummy's drawn height in pixels at the nearest range
+    health: int
 
 
 SIZES = {
-    "s": Size("Small", 1.10, 125, 110),
-    "m": Size("Medium", 1.0, 200, 150),
-    "l": Size("Large", 0.90, 275, 190),
+    "s": Size("Small", 1.10, 125),
+    "m": Size("Medium", 1.0, 200),
+    "l": Size("Large", 0.90, 275),
 }
 # Added to the to-hit roll for a target behind cover, and for one on the move.
 COVER = {"none": 0, "light": 10, "heavy": 25}

@@ -29,16 +29,23 @@ class Players:
         finally:
             db.close()
 
-    def load(self, sub: str) -> tuple[dict, float] | None:
+    def merge(
+        self, sub: str, range_state: dict | None, saved_at: float, destroyed: int = 0
+    ) -> tuple[dict | None, int, float]:
+        """Adds destroyed to the account's count and keeps whichever range is newer, the account's or the one
+        given. Returns the range, count and stamp the account now holds."""
         with self._db() as db:
+            # Takes the write lock before reading, so two requests cannot both add to the same old count.
+            db.execute("BEGIN IMMEDIATE")
             row = db.execute("SELECT progress, saved_at FROM players WHERE portfolio_sub = ?", (sub,)).fetchone()
-        return (json.loads(row[0]), row[1]) if row else None
-
-    def store(self, sub: str, progress: dict, saved_at: float) -> None:
-        with self._db() as db:
+            if row:
+                stored = json.loads(row[0])
+                destroyed += stored.get("destroyed") or 0
+                if row[1] > saved_at:
+                    range_state, saved_at = stored.get("range"), row[1]
             db.execute(
                 """INSERT INTO players (portfolio_sub, progress, saved_at) VALUES (?, ?, ?)
-                   ON CONFLICT (portfolio_sub) DO UPDATE SET progress = excluded.progress, saved_at = excluded.saved_at
-                   WHERE excluded.saved_at >= players.saved_at""",
-                (sub, json.dumps(progress), saved_at),
+                   ON CONFLICT (portfolio_sub) DO UPDATE SET progress = excluded.progress, saved_at = excluded.saved_at""",
+                (sub, json.dumps({"range": range_state, "destroyed": destroyed}), saved_at),
             )
+        return range_state, destroyed, saved_at

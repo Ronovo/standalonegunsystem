@@ -1,5 +1,4 @@
-{% from "_macros.html" import ammo_display, gun_icon, meter, size_radios %}
-{% set health = [dummy.health, 0]|max %}
+{% from "_macros.html" import ammo_display, gun_icon, meter, size_radios, stat_list with context %}
 <div class="range-grid">
   <section class="panel loadout">
     <h2 class="panel-title">LOADOUT</h2>
@@ -7,27 +6,27 @@
       {{ gun_icon(weapon, "md") }}
       <div>
         <strong class="display">{{ weapon.name }}</strong><br>
-        <span class="muted">{{ weapon.weapon_type.class_name }} · {{ rs.fire_mode.display_name }}</span>
+        <span class="muted">{{ weapon.weapon_type.class_name }} · {{ fire_mode.display_name }}</span>
       </div>
     </div>
     <div class="readout-line">
       <span class="caption">Ammo</span>
-      {{ ammo_display(weapon) }}
-      <span class="num" data-bind="ammo">{{ weapon.current_ammo }}/{{ weapon.max_ammo }}</span>
+      {{ ammo_display(ammo, weapon.max_ammo) }}
+      <span class="num"><span data-bind="ammo">{{ ammo }}</span>/{{ weapon.max_ammo }}</span>
     </div>
     <div class="readout-line">
       <span class="caption">Hit chance</span>
-      {{ meter(hit_chance * 100, 100, "chance " ~ ((hit_chance * 100)|percent|chance_class)) }}
-      <span class="num">{{ "%.0f"|format(hit_chance * 100) }}% first shot</span>
+      {{ meter(hit_percent, 100, "chance " ~ (hit_percent|chance_class)) }}
+      <span class="num">{{ hit_percent }}% first shot</span>
     </div>
     <details class="menu-details">
       <summary class="menu-item" data-key="5"><span class="key">5</span><span class="label">Current weapon info</span></summary>
-      <pre class="readout">{{ weapon.describe(include_ammo=True) }}</pre>
+      {{ stat_list(weapon) }}
     </details>
   </section>
 
   <section class="panel lane">
-    <h2 class="panel-title">DUMMY · <span data-bind="distance">{{ dummy.distance }}</span> M</h2>
+    <h2 class="panel-title">DUMMY · {{ dummy.distance }} M</h2>
     <div class="lane-view">
       <svg class="lane-scene" viewBox="0 0 600 240" preserveAspectRatio="none" aria-hidden="true">
         <rect class="scene-wall" width="600" height="110"/>
@@ -39,22 +38,22 @@
           <text class="scene-mark" x="22" y="{{ y + 4 }}">{{ distance }} m</text>
         {% endfor %}
       </svg>
-      <div class="dummy-stand" style="--far: {{ dummy_far }}; --h: {{ dummy_height }}px">
-        <div class="dummy{% if dummy.is_destroyed() %} destroyed{% endif %}" data-bind="dummy">{% include "svg/dummy.svg" %}</div>
+      <div class="dummy-stand" style="--far: {{ dummy.far }}; --h: {{ dummy.height }}px">
+        <div class="dummy{% if dummy.destroyed %} destroyed{% endif %}" data-bind="dummy">{% include "svg/dummy.svg" %}</div>
         <div class="reticle" data-bind="reticle"><i></i></div>
         <div class="lane-fx" data-bind="fx"></div>
       </div>
     </div>
     <div class="readout-line">
       <span class="caption">{{ dummy.size_label }} dummy</span>
-      {{ meter(health, dummy.max_health, "health") }}
-      <span class="num"><span data-bind="health">{{ health }}</span>/{{ dummy.max_health }}</span>
+      {{ meter(dummy.health, dummy.max_health, "health") }}
+      <span class="num"><span data-bind="health">{{ dummy.health }}</span>/{{ dummy.max_health }}</span>
     </div>
   </section>
 
   <section class="panel shooting">
     <h2 class="panel-title">SHOOTING MENU</h2>
-    {% if dummy.is_destroyed() %}
+    {% if dummy.destroyed %}
       <p class="alert">DUMMY DESTROYED! You have destroyed {{ destroyed }} dumm{{ "y" if destroyed == 1 else "ies" }}.</p>
       <form method="post" action="{{ url_for('main.range_new_dummy') }}" class="menu-row" data-live="dummy">
         <button class="menu-item" data-key="1"><span class="key">1</span><span class="label">New dummy at the same range</span></button>
@@ -64,9 +63,9 @@
       <ol class="menu">
         <li>
           <form method="post" action="{{ url_for('main.range_fire') }}" id="fire-form" data-live="fire">
-            <button class="menu-item fire" data-key="1" {% if not weapon.current_ammo %}disabled{% endif %}>
-              <span class="key">1</span><span class="label">Fire {{ rs.fire_label }}</span>
-              {% if not weapon.current_ammo %}<span class="hint">Out of ammo</span>{% endif %}
+            <button class="menu-item fire" data-key="1" {% if not ammo %}disabled{% endif %}>
+              <span class="key">1</span><span class="label">Fire {{ fire_label }}</span>
+              {% if not ammo %}<span class="hint">Out of ammo</span>{% endif %}
             </button>
           </form>
         </li>
@@ -77,15 +76,15 @@
             </button>
             <span class="segmented">
               {% for mode in weapon.fire_modes %}
-                <button class="chip{% if mode == rs.fire_mode %} active{% endif %}" name="mode" value="{{ mode.value }}">{{ mode.display_name }}</button>
+                <button class="chip{% if mode == fire_mode %} active{% endif %}" name="mode" value="{{ mode.value }}">{{ mode.display_name }}</button>
               {% endfor %}
             </span>
           </form>
           <label class="inline-field rounds">Rounds per pull
-            {% if rs.fire_mode.name == "AUTO" %}
-              <input type="number" name="rounds" form="fire-form" min="2" max="{{ weapon.max_ammo }}" value="{{ [rs.state.rounds, weapon.max_ammo]|min }}">
+            {% if fire_mode.name == "AUTO" %}
+              <input type="number" name="rounds" form="fire-form" min="2" max="{{ weapon.max_ammo }}" value="{{ rounds }}">
             {% else %}
-              <input type="number" name="rounds" form="fire-form" value="{{ 3 if rs.fire_mode.name == "BURST" else 1 }}" disabled>
+              <input type="number" name="rounds" form="fire-form" value="{{ rounds }}" disabled>
             {% endif %}
           </label>
         </li>

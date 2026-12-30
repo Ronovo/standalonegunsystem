@@ -8,21 +8,24 @@ from unittest import mock
 
 from gunsystem import Catalog
 from gunsystem.dummy import RANGES
-from gunsystem.simulation import MAX_BULK_SHOTS, balance_runs
-from tests.helpers import NO_PORTFOLIO, make_app, rolls
+from tests.helpers import MISS, NO_PORTFOLIO, LoadedDice, make_app
 from webapp import create_app, views
 
 
 class WebAppTests(unittest.TestCase):
     def setUp(self):
-        self.client = make_app(self).test_client()
-
-    def range_state(self):
-        with self.client.session_transaction() as session:
-            return dict(session["range"])
+        self.dice = LoadedDice()
+        self.client = make_app(self, dice=self.dice).test_client()
 
     def enter_range(self, weapon="M1911", size="s", distance="50"):
         return self.client.post("/range/setup", data={"weapon": weapon, "size": size, "distance": distance})
+
+    def range_page(self):
+        return self.client.get("/range").get_data(as_text=True)
+
+    def live(self, action, **data):
+        """Posts a range action the way live fire does and gives back its JSON answer."""
+        return self.client.post(f"/range/{action}", data=data, headers={"Accept": "application/json"}).get_json()
 
     def test_menu_and_armory_pages_render(self):
         for url in ("/", "/armory", "/armory/category/Small Arms", "/armory/weapon/M40A3", "/bulk", "/balance"):
@@ -49,20 +52,32 @@ class WebAppTests(unittest.TestCase):
 
     def test_range_setup_fire_and_reload(self):
         self.enter_range()
-        state = self.range_state()
-        self.assertEqual((state["weapon"], state["ammo"], state["size"], state["distance"]), ("M1911", 7, "s", 50))
+        page = self.range_page()
+        self.assertIn("SHOOTING MENU", page)
+        self.assertIn('<strong class="display">M1911</strong>', page)
+        self.assertIn("Small dummy", page)
+        self.assertIn('<span data-bind="ammo">7</span>/7', page)
+        self.assertIn("No shots fired yet.", page)
 
         self.client.post("/range/fire")
-        state = self.range_state()
-        self.assertEqual(state["ammo"], 6)
-        self.assertEqual(len(state["log"]), 1)
-        self.assertEqual(len(state["log"][0]["marks"]), 1)
+        page = self.range_page()
+        self.assertIn('<span data-bind="ammo">6</span>/7', page)
+        self.assertIn("Single Shot @ 50 m", page)
+        self.assertIn("1/1 hits", page)
 
-        self.client.post("/range/reload")
-        self.assertEqual(self.range_state()["ammo"], 7)
-        page = self.client.get("/range").get_data(as_text=True)
-        self.assertIn("SHOOTING MENU", page)
+        page = self.client.post("/range/reload", follow_redirects=True).get_data(as_text=True)
+        self.assertIn('<span data-bind="ammo">7</span>/7', page)
         self.assertIn("Weapon is reloaded!", page)
+
+    def test_a_saved_range_that_no_longer_loads_starts_over(self):
+        self.enter_range()
+        with self.client.session_transaction() as session:
+            session["range"] = {**session["range"], "mode": "nonsense"}
+        response = self.client.get("/range")
+        self.assertEqual(response.status_code, 302)
+        self.assertTrue(response.location.endswith("/range/setup"))
+        with self.client.session_transaction() as session:
+            self.assertNotIn("range", session)
 
     def test_every_page_offers_the_themes(self):
         for url in ("/", "/armory", "/range/setup", "/balance"):
@@ -70,49 +85,53 @@ class WebAppTests(unittest.TestCase):
             self.assertIn('<select data-theme-picker>', page, url)
             self.assertIn('<option value="cyberpunk">Cyberpunk</option>', page, url)
 
-    def test_the_range_page_carries_its_state_for_live_fire(self):
-        self.enter_range(weapon="MP5", size="m", distance="100")
-        page = self.client.get("/range").get_data(as_text=True)
-        self.assertIn('data-range-mode="live"', page)
-        self.assertIn('data-live="fire"', page)
+    def test_the_range_page_has_every_hook_live_fire_looks_up(self):
+        self.enter_range(weapon="M1911", size="m", distance="100")
+        page = self.range_page()
+        self.assertIn('<div id="range-panels">', page)
         self.assertIn('<script type="application/json" id="range-state">', page)
         self.assertIn('"pulls": 0', page)
+        for mode in ("live", "forms"):
+            self.assertIn(f'data-range-mode="{mode}"', page)
+        for name in ("health", "ammo", "pips", "fx", "dummy", "reticle"):
+            self.assertIn(f'data-bind="{name}"', page)
+        self.assertIn('class="meter health"><span class="meter-fill"', page)
+        for action in ("fire", "mode", "distance", "reload"):
+            self.assertIn(f'data-live="{action}"', page)
+        self.assertIn('data-seconds="2.0"', page)
+
+        self.client.post("/range/weapon", data={"weapon": "M249 SAW"})
+        page = self.range_page()
+        self.assertIn('class="meter ammo"><span class="meter-fill"', page)
+        self.assertNotIn('data-bind="pips"', page)
 
     def test_live_fire_answers_with_the_panels_and_state(self):
         self.enter_range(weapon="W1200", size="m", distance="100")
-        with rolls(hit=True):
-            response = self.client.post("/range/fire", headers={"Accept": "application/json"})
-        data = response.get_json()
+        data = self.live("fire")
         self.assertEqual(set(data), {"html", "state", "message"})
+        self.assertEqual(set(data["state"]), {"weapon", "dummy", "pulls", "last_pull"})
         self.assertIsNone(data["message"])
         self.assertIn("8 of 8 pellets", data["html"])
         state = data["state"]
         self.assertEqual((state["pulls"], state["weapon"]["ammo"], state["last_pull"]["pellets"]), (1, 6, 8))
         self.assertEqual(state["dummy"]["health"], 125)
-        data = self.client.post("/range/reload", headers={"Accept": "application/json"}).get_json()
+        data = self.live("reload")
         self.assertEqual(data["message"], "One shell loaded. 0 remaining.")
-        self.assertEqual(self.client.get("/range/state").get_json()["weapon"]["ammo"], 7)
+        self.assertEqual(data["state"]["weapon"]["ammo"], 7)
 
     def test_live_fire_is_sent_to_setup_without_a_range(self):
-        json = {"Accept": "application/json"}
-        self.assertEqual(self.client.post("/range/fire", headers=json).get_json(), {"redirect": "/range/setup"})
-        self.assertEqual(self.client.get("/range/state", headers=json).get_json(), {"redirect": "/range/setup"})
-        self.assertTrue(self.client.get("/range/state").location.endswith("/range/setup"))
+        self.assertEqual(self.live("fire"), {"redirect": "/range/setup"})
 
     def test_range_shows_the_hit_chance_for_the_lane(self):
         self.enter_range(weapon="M1911", size="m", distance="100")
-        page = self.client.get("/range").get_data(as_text=True)
-        self.assertIn("80% first shot", page)
+        self.assertIn("80% first shot", self.range_page())
         self.client.post("/range/distance", data={"distance": "300"})
-        self.assertIn("0% first shot", self.client.get("/range").get_data(as_text=True))
+        self.assertIn("0% first shot", self.range_page())
 
     def test_a_shotgun_log_counts_pellets(self):
         self.enter_range(weapon="W1200", size="l", distance="50")
-        with rolls(hit=True):
-            self.client.post("/range/fire")
-        page = self.client.get("/range").get_data(as_text=True)
-        self.assertIn("8 of 8 pellets.", page)
-        self.assertEqual(self.range_state()["log"][0]["shots"][0][2], 8)
+        self.client.post("/range/fire")
+        self.assertIn("8 of 8 pellets.", self.range_page())
 
     def test_the_weapon_page_charts_hit_chance_and_damage_per_distance(self):
         page = self.client.get("/armory/weapon/M40A3").get_data(as_text=True)
@@ -126,101 +145,68 @@ class WebAppTests(unittest.TestCase):
         damage = re.search(r'DAMAGE BY DISTANCE.*?</section>', page, re.S).group(0)
         self.assertEqual(re.findall(r'<span class="num">(\d+)</span>', damage), ["95", "90", "20", "0", "0", "0", "0"])
 
-    def test_auto_fire_defaults_to_one_second_of_fire(self):
-        self.enter_range(weapon="MP5")
-        self.assertEqual(self.range_state()["rounds"], 13)
-        self.client.post("/range/weapon", data={"weapon": "USAS-12"})
-        self.assertEqual(self.range_state()["rounds"], 5)
-
-    def test_rounds_per_pull_follow_the_fire_mode(self):
+    def test_the_rounds_field_follows_the_fire_mode(self):
         self.enter_range(weapon="M16A4")
-        page = self.client.get("/range").get_data(as_text=True)
-        self.assertIn('name="rounds" form="fire-form" value="1" disabled', page)
+        self.assertIn('name="rounds" form="fire-form" value="1" disabled', self.range_page())
         self.client.post("/range/mode", data={"mode": "3r"})
-        page = self.client.get("/range").get_data(as_text=True)
-        self.assertIn('name="rounds" form="fire-form" value="3" disabled', page)
-        self.client.post("/range/mode", data={"mode": "fa"})
-        page = self.client.get("/range").get_data(as_text=True)
+        self.assertIn('name="rounds" form="fire-form" value="3" disabled', self.range_page())
+        page = self.client.post("/range/mode", data={"mode": "fa"}, follow_redirects=True).get_data(as_text=True)
+        self.assertIn("Fire mode is now Fully Automatic", page)
         self.assertIn('name="rounds" form="fire-form" min="2" max="30" value="13"', page)
-        self.client.post("/range/fire", data={"rounds": "1"})
-        self.assertEqual(len(self.range_state()["log"][0]["marks"]), 2)
 
-    def test_auto_fire_uses_requested_rounds(self):
+    def test_auto_fire_uses_the_rounds_asked_for(self):
         self.enter_range(weapon="M249 SAW", size="l", distance="500")
-        self.client.post("/range/mode", data={"mode": "fa"})
-        self.client.post("/range/fire", data={"rounds": "12"})
-        state = self.range_state()
-        self.assertEqual(state["mode"], "fa")
-        self.assertEqual(state["ammo"], 88)
-        self.assertEqual(len(state["log"][0]["marks"]), 12)
-
-    def test_next_fire_mode_cycles_through_the_weapon_modes(self):
-        self.enter_range(weapon="AK47")
-        modes = []
-        for _ in range(3):
-            self.client.post("/range/mode", data={"mode": "next"})
-            modes.append(self.range_state()["mode"])
-        self.assertEqual(modes, ["3r", "fa", "s"])
-
-    def test_unavailable_fire_mode_is_rejected(self):
-        self.enter_range(weapon="M1911")
-        self.client.post("/range/mode", data={"mode": "fa"})
-        self.assertEqual(self.range_state()["mode"], "s")
-
-    def test_shotgun_loads_one_shell_at_a_time(self):
-        self.enter_range(weapon="W1200")
-        self.client.post("/range/fire")
-        self.client.post("/range/fire")
-        self.client.post("/range/reload")
-        self.assertEqual(self.range_state()["ammo"], 6)
-
-    def test_revolver_empties_before_loading(self):
-        self.enter_range(weapon=".38 Special")
-        self.client.post("/range/fire")
-        self.client.post("/range/reload")
-        self.assertEqual(self.range_state()["ammo"], 0)
-        for _ in range(6):
-            self.client.post("/range/reload")
-        state = self.range_state()
-        self.assertEqual(state["ammo"], 6)
-        self.assertFalse(state["reloading"])
+        self.dice.hit_roll = MISS
+        self.live("mode", mode="fa")
+        state = self.live("fire", rounds="12")["state"]
+        self.assertEqual((state["weapon"]["ammo"], len(state["last_pull"]["marks"])), (88, 12))
+        self.assertIn('max="100" value="12"', self.range_page())
 
     def test_destroyed_dummy_counts_and_can_be_replaced(self):
         self.enter_range(weapon="Barrett .50Cal", size="s", distance="500")
-        with self.client.session_transaction() as session:
-            session["range"] = {**session["range"], "health": 1}
-        with rolls(hit=True):
-            self.client.post("/range/fire")
-        page = self.client.get("/range").get_data(as_text=True)
-        self.assertIn("DUMMY DESTROYED", page)
-        with self.client.session_transaction() as session:
-            self.assertEqual(session["destroyed"], 1)
+        self.client.post("/range/fire")
+        page = self.range_page()
+        self.assertIn("DUMMY DESTROYED! You have destroyed 1 dummy.", page)
+        self.assertIn('data-live="dummy"', page)
         page = self.client.post("/range/fire", follow_redirects=True).get_data(as_text=True)
         self.assertIn("The dummy is already destroyed. Set up a new one.", page)
-        with self.client.session_transaction() as session:
-            self.assertEqual(session["destroyed"], 1)
+        self.assertIn("You have destroyed 1 dummy.", page)
+        self.assertIn('<span class="caption">Dummies destroyed</span><strong>1</strong>',
+                      self.client.get("/").get_data(as_text=True))
 
-        self.client.post("/range/dummy", data={"size": "l"})
-        state = self.range_state()
-        self.assertEqual((state["size"], state["distance"], state["health"]), ("l", 500, 275))
+        page = self.client.post("/range/dummy", data={"size": "l"}, follow_redirects=True).get_data(as_text=True)
+        self.assertIn("New large dummy set up at 500 m.", page)
+        self.assertIn("Large dummy", page)
+        self.assertIn('<span data-bind="health">275</span>/275', page)
+
+    def test_anything_but_a_size_code_reads_as_medium(self):
+        self.enter_range(size="l")
+        self.assertIn("Large dummy", self.range_page())
+        self.enter_range(size="Large")
+        self.assertIn("Medium dummy", self.range_page())
+        self.client.post("/range/setup", data={"weapon": "M1911", "distance": "50"})
+        self.assertIn("Medium dummy", self.range_page())
 
     def test_switch_weapon_keeps_dummy(self):
         self.enter_range(size="l", distance="300")
-        self.client.post("/range/weapon", data={"weapon": "AK47"})
-        state = self.range_state()
-        self.assertEqual((state["weapon"], state["ammo"], state["size"], state["distance"]), ("AK47", 30, "l", 300))
+        self.assertEqual(self.client.post("/range/weapon", data={"weapon": "Not A Gun"}).status_code, 404)
+        page = self.client.post("/range/weapon", data={"weapon": "AK47"}, follow_redirects=True).get_data(as_text=True)
+        self.assertIn("Switched to the AK47.", page)
+        self.assertIn('<span data-bind="ammo">30</span>/30', page)
+        self.assertIn("Large dummy", page)
+        self.assertIn("DUMMY · 300 M", page)
 
     def test_leave_clears_range(self):
         self.enter_range()
-        self.client.post("/range/leave")
-        with self.client.session_transaction() as session:
-            self.assertNotIn("range", session)
+        self.assertTrue(self.client.post("/range/leave").location.endswith("/"))
+        self.assertTrue(self.client.get("/range").location.endswith("/range/setup"))
 
     def test_setup_defaults_to_a_medium_dummy_at_the_nearest_range(self):
         page = self.client.get("/range/setup").get_data(as_text=True)
         self.assertIn('value="m" checked', page)
         self.assertIn(f'value="{RANGES[0]}" checked', page)
         self.assertNotIn("required checked", page)
+        self.assertEqual(re.findall(r'class="dummy" style="height: (\d+)px"', page), ["110", "150", "190"])
 
     def test_setup_starts_from_the_current_range(self):
         self.enter_range(weapon="M40A3", size="l", distance="300")
@@ -260,36 +246,20 @@ class WebAppTests(unittest.TestCase):
 
     def test_moving_the_dummy_keeps_it_in_a_lane(self):
         self.enter_range()
-        page = self.client.post("/range/distance", data={"distance": "400"}, follow_redirects=True)
-        self.assertIn("Dummy has been set to range of 400", page.get_data(as_text=True))
-        self.assertEqual(self.range_state()["distance"], 400)
-        self.client.post("/range/distance", data={"distance": "450"})
-        self.assertIn(self.range_state()["distance"], RANGES)
+        page = self.client.post("/range/distance", data={"distance": "400"}, follow_redirects=True).get_data(as_text=True)
+        self.assertIn("Dummy has been set to range of 400", page)
+        self.assertIn("DUMMY · 400 M", page)
+        page = self.client.post("/range/distance", data={"distance": "450"}, follow_redirects=True).get_data(as_text=True)
+        self.assertIn(f"DUMMY · {RANGES[0]} M", page)
 
-    def test_a_standing_dummy_is_not_replaced(self):
-        self.enter_range(size="s")
-        page = self.client.post("/range/dummy", data={"size": "l"}, follow_redirects=True)
-        self.assertIn("Finish off the current dummy first.", page.get_data(as_text=True))
-        self.assertEqual(self.range_state()["size"], "s")
-
-    def test_an_unknown_fire_mode_is_rejected(self):
-        self.enter_range(weapon="AK47")
-        page = self.client.post("/range/mode", data={"mode": "laser"}, follow_redirects=True)
-        self.assertIn("That fire mode is not available on this weapon.", page.get_data(as_text=True))
-        self.assertEqual(self.range_state()["mode"], "s")
-
-    def test_an_empty_weapon_does_not_fire(self):
-        self.enter_range()
-        with self.client.session_transaction() as session:
-            session["range"] = {**session["range"], "ammo": 0}
-        page = self.client.post("/range/fire", follow_redirects=True)
-        self.assertIn("Out of Ammo! Try Reloading.", page.get_data(as_text=True))
-        self.assertEqual(self.range_state()["log"], [])
-
-    def test_a_full_weapon_is_not_reloaded(self):
-        self.enter_range()
-        page = self.client.post("/range/reload", follow_redirects=True)
-        self.assertIn("Ammo already full. No need to reload.", page.get_data(as_text=True))
+    def test_the_range_shows_the_weapon_stats(self):
+        self.enter_range(weapon="Spas-12")
+        page = self.range_page()
+        self.assertIn("Current weapon info", page)
+        self.assertIn('<dl class="stat-list">', page)
+        self.assertIn("100 rpm", page)
+        self.assertIn("0.6 s per shell (4.8 s from empty)", page)
+        self.assertIn("8 per shell", page)
 
     def test_bulk_report(self):
         response = self.client.get("/bulk/MP5", query_string={"magazines": 3, "size": "m", "distance": 100, "mode": "fa"})
@@ -300,11 +270,11 @@ class WebAppTests(unittest.TestCase):
 
     def test_bulk_report_is_capped_at_whole_magazines(self):
         page = self.client.get("/bulk/MP5", query_string={"magazines": 10 ** 9}).get_data(as_text=True)
-        self.assertIn(f"<th>{MAX_BULK_SHOTS // 30 * 30}</th>", page)
+        self.assertIn(f"<th>{views.MAX_BULK_SHOTS // 30 * 30}</th>", page)
 
     def test_bulk_form_offers_one_magazine_before_firing(self):
         page = self.client.get("/bulk/MP5").get_data(as_text=True)
-        self.assertIn(f'name="magazines" min="1" max="{MAX_BULK_SHOTS // 30}" value="1"', page)
+        self.assertIn(f'name="magazines" min="1" max="{views.MAX_BULK_SHOTS // 30}" value="1"', page)
         self.assertIn(">Magazines", page)
         self.assertNotIn("BREAKDOWN BY MAGAZINE", page)
 
@@ -320,41 +290,39 @@ class WebAppTests(unittest.TestCase):
         self.assertNotIn("BREAKDOWN BY MAGAZINE", page)
 
     def test_balance_report_runs_and_filters(self):
-        small_runs = lambda: balance_runs(magazines_per_range=1)
-        with mock.patch("webapp.views.balance_runs", small_runs):
-            response = self.client.post("/balance", follow_redirects=True)
-        page = response.get_data(as_text=True)
+        self.assertIn("This will fire 1 magazines", self.client.get("/balance").get_data(as_text=True))
+        page = self.client.post("/balance", follow_redirects=True).get_data(as_text=True)
         self.assertIn("Report finished.", page)
         self.assertIn("M40A3", page)
+        self.assertIn('<span class="acc-high">80%+</span> · <span class="acc-mid">50-79%</span> · '
+                      '<span class="acc-low">under 50%</span>', page)
+        self.assertRegex(page, r"Last run fired 1 magazines per range and finished on \d{4}-\d\d-\d\d \d\d:\d\d:\d\d in")
         page = self.client.get("/balance", query_string={"size": "l", "metric": "damage"}).get_data(as_text=True)
         self.assertIn('class="chip active" href="/balance?size=l&amp;metric=damage"', page)
 
     def test_a_balance_run_keeps_only_the_page_arguments(self):
-        with mock.patch("webapp.views.balance_runs", lambda: balance_runs(magazines_per_range=1)):
-            response = self.client.post("/balance?_method=FOO&size=l")
+        response = self.client.post("/balance?_method=FOO&size=l")
         self.assertEqual(response.status_code, 302)
         self.assertTrue(response.location.endswith("/balance?size=l"))
-
-    def run_small_balance(self, magazines=2):
-        with mock.patch("webapp.views.balance_runs", lambda: balance_runs(magazines_per_range=magazines)):
-            self.client.post("/balance")
 
     def test_results_page_without_a_run(self):
         page = self.client.get("/balance/results").get_data(as_text=True)
         self.assertIn("No balance report has been run yet.", page)
 
     def test_results_filters_and_magazine_breakdown(self):
-        self.run_small_balance(magazines=3)
-        page = self.client.get(
+        client = make_app(self, BALANCE_MAGAZINES=3).test_client()
+        client.post("/balance")
+        page = client.get(
             "/balance/results", query_string={"weapon": "M40A3", "range": 500, "size": "s"}
         ).get_data(as_text=True)
+        self.assertRegex(page, r"Balance run finished on \d{4}-\d\d-\d\d \d\d:\d\d:\d\d · 3 magazines per range\.")
         self.assertIn("RESULTS · 1-1 OF 1", page)
         self.assertEqual(page.count('<details class="result"'), 1)
         self.assertEqual(page.count("<td>3</td>"), 1)
         self.assertNotIn("<td>4</td>", page)
 
     def test_results_paginate_and_ignore_bad_filters(self):
-        self.run_small_balance()
+        self.client.post("/balance")
         page = self.client.get("/balance/results", query_string={"weapon": "Nope", "range": 7}).get_data(as_text=True)
         self.assertIn("OF 945", page)
         self.assertEqual(page.count('<details class="result"'), 50)

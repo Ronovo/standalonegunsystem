@@ -1,178 +1,177 @@
-import time
+from dataclasses import dataclass, field
 
-from flask import session
-
-from gunsystem import Catalog, FireMode, ReloadStep, hit_chance
+from gunsystem import Catalog, Dice, FireMode, HeldWeapon, ReloadStep, Weapon, hit_chance
 from gunsystem.dummy import RANGES, Dummy
-from gunsystem.simulation import pull_trigger
-from gunsystem.target import SIZES
+from gunsystem.simulation import pull_trigger, rounds_for_pull
 
 LOG_LENGTH = 6
+LOG_KEYS = {"mode", "distance", "marks", "hits", "damage", "pellets"}
 FIRE_LABELS = {FireMode.SINGLE: "a shot", FireMode.BURST: "a 3 round burst", FireMode.AUTO: "a string"}
+RELOAD_MESSAGES = {
+    ReloadStep.EMPTY: "Gun unloaded. Load rounds one at a time.",
+    ReloadStep.MAGAZINE: "Weapon is reloaded!",
+    ReloadStep.SHELL: "One shell loaded. {left} remaining.",
+    ReloadStep.ROUND: "One bullet loaded. {left} remaining.",
+}
+# A dummy's drawn height in pixels at the nearest lane distance. At the farthest it is drawn FAR_SHRINK smaller.
+DUMMY_HEIGHTS = {"s": 110, "m": 150, "l": 190}
+FAR_SHRINK = 0.55
 
 
+def _check(ok: bool) -> None:
+    if not ok:
+        raise ValueError("not a saved range")
+
+
+def _pick_up(weapon: Weapon) -> tuple[HeldWeapon, FireMode, int]:
+    """A weapon as it is first held: loaded, on its first fire mode, with one second of full auto dialled in."""
+    held = HeldWeapon(weapon)
+    held.reload()
+    return held, weapon.fire_modes[0], rounds_for_pull(weapon, FireMode.AUTO)
+
+
+@dataclass
 class RangeSession:
-    """Range state for one browser, rebuilt from and saved to the signed Flask session cookie."""
+    """One player's time on the range: the held weapon, the dummy, the fire mode and the shot log. It is built
+    from saved state and turned back into it, and does not know where that state is kept."""
 
-    def __init__(self, state: dict):
-        self.state = state
-        self.weapon = Catalog.create(state["weapon"])
-        self.weapon.current_ammo = state["ammo"]
-        self.dummy = Dummy(state["size"], state["distance"])
-        self.dummy.health = state["health"]
-        if FireMode(state["mode"]) not in self.weapon.fire_modes:
-            raise ValueError("fire mode not on this weapon")
+    held: HeldWeapon
+    fire_mode: FireMode
+    rounds: int
+    dummy: Dummy
+    pulls: int = 0
+    log: list[dict] = field(default_factory=list)
+    # Dummies this object's trigger pulls destroyed, for whoever keeps the destroyed count.
+    dummies_destroyed: int = field(default=0, init=False)
 
     @classmethod
-    def load(cls) -> "RangeSession | None":
-        state = session.get("range")
-        if not state:
-            return None
+    def enter(cls, weapon: Weapon, size: str, distance: int) -> "RangeSession":
+        return cls(*_pick_up(weapon), Dummy(distance, size))
+
+    @classmethod
+    def from_state(cls, state: dict) -> "RangeSession | None":
+        """The range session a saved state describes, or None when a key is missing or holds a value that could
+        not have been saved."""
         try:
-            return cls(dict(state))
-        except (KeyError, ValueError, TypeError):
-            session.pop("range", None)
+            weapon = Catalog.get(state["weapon"])
+            dummy = Dummy(state["distance"], state["size"])
+            fire_mode = FireMode(state["mode"])
+            _check(fire_mode in weapon.fire_modes and dummy.distance in RANGES)
+            _check(type(state["reloading"]) is bool)
+            for key, most in (("ammo", weapon.max_ammo), ("health", dummy.max_health), ("rounds", weapon.max_ammo),
+                              ("pulls", float("inf"))):
+                _check(type(state[key]) is int and 0 <= state[key] <= most)
+            _check(type(state["log"]) is list and all(LOG_KEYS <= entry.keys() for entry in state["log"]))
+        except (KeyError, ValueError, TypeError, AttributeError):
             return None
+        dummy.health = state["health"]
+        held = HeldWeapon(weapon, state["ammo"], state["reloading"])
+        return cls(held, fire_mode, state["rounds"], dummy, state["pulls"], state["log"])
 
-    @classmethod
-    def start(cls, weapon_name: str, size: str, distance: int) -> "RangeSession":
-        weapon = Catalog.create(weapon_name)
-        dummy = Dummy(size, distance)
-        return cls(
-            {
-                "weapon": weapon.name,
-                "ammo": weapon.max_ammo,
-                "mode": weapon.fire_modes[0].value,
-                "reloading": False,
-                "size": dummy.size,
-                "distance": dummy.distance,
-                "health": dummy.max_health,
-                "log": [],
-                "pulls": 0,
-                "rounds": min(weapon.rounds_per_pull, weapon.max_ammo),
-            }
-        )
-
-    def save(self) -> None:
-        self.state.update(
-            weapon=self.weapon.name,
-            ammo=self.weapon.current_ammo,
-            size=self.dummy.size,
-            distance=self.dummy.distance,
-            health=self.dummy.health,
-        )
-        session.permanent = True
-        session["range"] = self.state
-        session["saved_at"] = time.time()
-
-    @property
-    def fire_mode(self) -> FireMode:
-        return FireMode(self.state["mode"])
-
-    @property
-    def fire_label(self) -> str:
-        return FIRE_LABELS[self.fire_mode]
-
-    def hit_chance(self) -> float:
-        """The chance the first shot of a pull lands on the dummy as it stands."""
-        return hit_chance(self.weapon, self.dummy)
-
-    def dummy_far(self) -> float:
-        """How far down the lane the dummy stands, 0 at the nearest range and 1 at the farthest."""
-        return (self.dummy.distance - RANGES[0]) / (RANGES[-1] - RANGES[0])
-
-    def dummy_height(self) -> int:
-        return round(SIZES[self.dummy.size].height * (1 - 0.55 * self.dummy_far()))
-
-    def to_dict(self) -> dict:
-        """What the live range page needs to play a pull and keep its readouts right."""
-        step = self.reload_step()
+    def to_state(self) -> dict:
         return {
-            "weapon": {
-                "name": self.weapon.name,
-                "ammo": self.weapon.current_ammo,
-                "max_ammo": self.weapon.max_ammo,
-                "pellets": self.weapon.pellets,
-                "mode": self.fire_mode.value,
-                "rounds": self.state["rounds"],
-                "reload_step": step.label if step else None,
-                "reload_seconds": self.weapon.reload_seconds,
-            },
-            "dummy": {
-                "size": self.dummy.size,
-                "distance": self.dummy.distance,
-                "health": max(self.dummy.health, 0),
-                "max_health": self.dummy.max_health,
-                "destroyed": self.dummy.is_destroyed(),
-                "height": self.dummy_height(),
-            },
-            "hit_chance": self.hit_chance(),
-            "pulls": self.state["pulls"],
-            "last_pull": self.state["log"][0] if self.state["log"] else None,
-            "destroyed": session.get("destroyed", 0),
+            "weapon": self.held.weapon.name,
+            "ammo": self.held.ammo,
+            "mode": self.fire_mode.value,
+            "reloading": self.held.loading,
+            "size": self.dummy.size,
+            "distance": self.dummy.distance,
+            "health": self.dummy.health,
+            "log": self.log,
+            "pulls": self.pulls,
+            "rounds": self.rounds,
         }
 
-    def equip(self, weapon_name: str) -> None:
-        self.weapon = Catalog.create(weapon_name)
-        self.weapon.reload()
-        self.state.update(
-            mode=self.weapon.fire_modes[0].value,
-            reloading=False,
-            rounds=min(self.weapon.rounds_per_pull, self.weapon.max_ammo),
-        )
+    def view(self) -> dict:
+        """Everything the range page shows about this session."""
+        weapon, dummy = self.held.weapon, self.dummy
+        step = self.held.next_reload_step()
+        far = (dummy.distance - RANGES[0]) / (RANGES[-1] - RANGES[0])
+        return {
+            "weapon": weapon,
+            "ammo": self.held.ammo,
+            "fire_mode": self.fire_mode,
+            "fire_label": FIRE_LABELS[self.fire_mode],
+            "rounds": rounds_for_pull(weapon, self.fire_mode, self.rounds),
+            "reload_label": step.label if step else None,
+            "hit_percent": round(hit_chance(weapon, dummy) * 100),
+            "dummy": {
+                "size": dummy.size,
+                "size_label": dummy.size_label,
+                "distance": dummy.distance,
+                "health": dummy.health,
+                "max_health": dummy.max_health,
+                "destroyed": dummy.is_destroyed(),
+                "far": far,
+                "height": round(DUMMY_HEIGHTS[dummy.size] * (1 - FAR_SHRINK * far)),
+            },
+            "log": self.log,
+            "pulls": self.pulls,
+        }
 
-    def new_dummy(self, size: str) -> None:
-        self.dummy = Dummy(size, self.dummy.distance)
+    def live_state(self) -> dict:
+        """What the live range page needs to play a pull."""
+        dummy = self.dummy
+        return {
+            "weapon": {"ammo": self.held.ammo, "max_ammo": self.held.weapon.max_ammo},
+            "dummy": {"health": dummy.health, "max_health": dummy.max_health, "destroyed": dummy.is_destroyed()},
+            "pulls": self.pulls,
+            "last_pull": self.log[0] if self.log else None,
+        }
 
-    def set_fire_mode(self, value: str) -> bool:
-        modes = self.weapon.fire_modes
+    def equip(self, weapon: Weapon) -> str:
+        self.held, self.fire_mode, self.rounds = _pick_up(weapon)
+        return f"Switched to the {weapon.name}."
+
+    def set_fire_mode(self, value: str) -> str:
+        """Switch to the fire mode with this code, or to the weapon's next one for "next"."""
+        modes = self.held.weapon.fire_modes
         if value == "next":
-            mode = modes[(modes.index(self.fire_mode) + 1) % len(modes)]
+            self.fire_mode = modes[(modes.index(self.fire_mode) + 1) % len(modes)]
+        elif value in [mode.value for mode in modes]:
+            self.fire_mode = FireMode(value)
         else:
-            try:
-                mode = FireMode(value)
-            except ValueError:
-                return False
-            if mode not in modes:
-                return False
-        self.state["mode"] = mode.value
-        return True
+            return "That fire mode is not available on this weapon."
+        return "Fire mode is now " + self.fire_mode.display_name
 
-    def fire(self, requested: int) -> str | None:
+    def move_dummy(self, distance: int) -> str:
+        self.dummy.distance = distance
+        return f"Dummy has been set to range of {distance}"
+
+    def new_dummy(self, size: str) -> str:
+        if not self.dummy.is_destroyed():
+            return "Finish off the current dummy first."
+        self.dummy = Dummy(self.dummy.distance, size)
+        return f"New {self.dummy.size_label.lower()} dummy set up at {self.dummy.distance} m."
+
+    def fire(self, requested: int, dice: Dice) -> str | None:
         """Pull the trigger once. Returns a message when the shot could not be taken."""
         if self.dummy.is_destroyed():
             return "The dummy is already destroyed. Set up a new one."
-        if self.weapon.current_ammo == 0:
+        if self.held.ammo == 0:
             return "Out of Ammo! Try Reloading."
-        requested = min(max(requested, 2), self.weapon.max_ammo)
         if self.fire_mode is FireMode.AUTO:
-            self.state["rounds"] = requested
-        shots = pull_trigger(self.weapon, self.dummy, self.fire_mode, requested)
-        self.state["reloading"] = False
-        self.state["pulls"] += 1
+            self.rounds = rounds_for_pull(self.held.weapon, self.fire_mode, requested)
+        shots = pull_trigger(self.held, self.dummy, self.fire_mode, requested, dice)
+        self.pulls += 1
         entry = {
             "mode": self.fire_mode.display_name,
             "distance": self.dummy.distance,
             "marks": "".join("*" if r.critical else "+" if r.hit else "-" for r, _ in shots),
             "hits": sum(r.hit for r, _ in shots),
             "damage": sum(r.damage for r, _ in shots),
-            "pellets": self.weapon.pellets,
-            "shots": [[r.damage, max(health, 0), r.pellets_hit] for r, health in shots],
+            "pellets": self.held.weapon.pellets,
+            "shots": [[r.damage, health, r.pellets_hit] for r, health in shots],
         }
-        older = [{key: value for key, value in e.items() if key != "shots"} for e in self.state["log"]]
-        self.state["log"] = [entry] + older[: LOG_LENGTH - 1]
+        older = [{key: value for key, value in e.items() if key != "shots"} for e in self.log]
+        self.log = [entry] + older[: LOG_LENGTH - 1]
         if self.dummy.is_destroyed():
-            session["destroyed"] = session.get("destroyed", 0) + 1
+            self.dummies_destroyed += 1
         return None
 
-    def reload_step(self) -> ReloadStep | None:
-        """The next reload action, or None when the weapon is full."""
-        return self.weapon.next_reload_step(self.state["reloading"])
-
     def reload(self) -> str:
-        step = self.reload_step()
+        step = self.held.next_reload_step()
         if step is None:
             return "Ammo already full. No need to reload."
-        message = self.weapon.take_reload_step(step)
-        self.state["reloading"] = step is not ReloadStep.MAGAZINE and self.weapon.current_ammo < self.weapon.max_ammo
-        return message
+        self.held.take_reload_step(step)
+        return RELOAD_MESSAGES[step].format(left=self.held.weapon.max_ammo - self.held.ammo)

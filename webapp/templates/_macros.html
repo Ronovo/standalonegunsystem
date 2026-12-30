@@ -39,12 +39,28 @@
 </div>
 {%- endmacro %}
 
-{% macro ammo_display(weapon) -%}
-{% if weapon.max_ammo <= 30 -%}
-<span class="pips" data-bind="pips">{% for i in range(weapon.max_ammo) %}<i{% if i < weapon.current_ammo %} class="on"{% endif %}></i>{% endfor %}</span>
+{% macro ammo_display(ammo, max_ammo) -%}
+{% if max_ammo <= 30 -%}
+<span class="pips" data-bind="pips">{% for i in range(max_ammo) %}<i{% if i < ammo %} class="on"{% endif %}></i>{% endfor %}</span>
 {%- else -%}
-{{ meter(weapon.current_ammo, weapon.max_ammo, "ammo") }}
+{{ meter(ammo, max_ammo, "ammo") }}
 {%- endif %}
+{%- endmacro %}
+
+{% macro stat_list(weapon) -%}
+<dl class="stat-list">
+  <div><dt>Damage</dt><dd>{{ meter(weapon.damage, stat_max.damage) }}<span class="num">{{ weapon.damage }}</span></dd></div>
+  <div><dt>Accuracy</dt><dd>{{ meter(weapon.base_accuracy, stat_max.base_accuracy) }}<span class="num">{{ weapon.base_accuracy }}</span></dd></div>
+  <div><dt>Base range</dt><dd>{{ meter(weapon.range_m, stat_max.range) }}<span class="num">{{ weapon.range_m }} m</span></dd></div>
+  <div><dt>Max range</dt><dd>{{ meter(weapon.max_range, stat_max.range) }}<span class="num">{{ weapon.max_range }} m</span></dd></div>
+  <div><dt>Max ammo</dt><dd>{{ meter(weapon.max_ammo, stat_max.max_ammo) }}<span class="num">{{ weapon.max_ammo }}</span></dd></div>
+  <div><dt>Rate of fire</dt><dd>{{ meter(weapon.rpm, stat_max.rpm) }}<span class="num">{{ weapon.rpm }} rpm</span></dd></div>
+</dl>
+<div class="facts">
+  <p><span class="caption">Fire modes</span>{{ weapon.fire_mode_names() }}</p>
+  <p><span class="caption">Reload</span>{{ weapon.reload_style.note }} {{ weapon.reload_label }}</p>
+  {% if weapon.pellets > 1 %}<p><span class="caption">Pellets</span>{{ weapon.pellets }} per shell</p>{% endif %}
+</div>
 {%- endmacro %}
 
 {% macro weapon_cards(groups, endpoint) -%}

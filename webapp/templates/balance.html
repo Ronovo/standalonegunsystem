@@ -14,7 +14,7 @@
   <p class="muted">Log in with your portfolio account to run a balance report. Each account keeps its own results.</p>
   {% endif %}
   {% if run %}
-    <p class="muted">Last run finished at {{ run.finished }} in {{ run.seconds }} s.</p>
+    <p class="muted">Last run fired {{ run.magazines }} magazines per range and finished on {{ run.finished }} in {{ run.seconds }} s.</p>
     <ol class="cards menu-grid">
       {{ menu_card(2, url_for('main.balance_results'), "View detailed results", "Summary, filters and accuracy per magazine", "assault") }}
     </ol>
@@ -39,16 +39,17 @@
         <tr><th>Weapon</th><th>Mode</th>{% for distance in ranges %}<th class="num">{{ distance }} m</th>{% endfor %}</tr>
       </thead>
       <tbody>
-        {% for row in rows %}
-          {% if loop.first or row.group != loop.previtem.group %}
-            <tr class="group"><th colspan="{{ ranges|length + 2 }}">{{ class_icon(row.group, "xs") }}{{ row.group }}</th></tr>
+        {% for weapon, fire_mode, cells in rows %}
+          {% set group = weapon.weapon_type.class_name %}
+          {% if loop.first or group != loop.previtem[0].weapon_type.class_name %}
+            <tr class="group"><th colspan="{{ ranges|length + 2 }}">{{ class_icon(group, "xs") }}{{ group }}</th></tr>
           {% endif %}
           <tr>
-            <td>{{ row.weapon }}</td>
-            <td class="muted">{{ row.mode }}</td>
-            {% for cell in row.ranges|map(attribute="total") %}
-              <td class="num heat {{ cell|accuracy_class }}" style="--v: {{ cell.accuracy|percent }}%" title="{{ cell.hits }}/{{ cell.shots }} hits · {{ cell.destroyed }} destroyed · {{ cell.damage }} damage">
-                {%- if metric == "accuracy" %}{{ "%.0f"|format(cell.accuracy) }}%{% else %}{{ cell[metric] }}{% endif -%}
+            <td>{{ weapon.name }}</td>
+            <td class="muted">{{ fire_mode.display_name }}</td>
+            {% for total in cells|map(attribute="total") %}
+              <td class="num heat {{ total.accuracy|chance_class }}" style="--v: {{ total.accuracy|percent }}%" title="{{ total.hits }}/{{ total.shots }} hits · {{ total.destroyed }} destroyed · {{ total.damage }} damage">
+                {%- if metric == "accuracy" %}{{ "%.0f"|format(total.accuracy) }}%{% else %}{{ total[metric] }}{% endif -%}
               </td>
             {% endfor %}
           </tr>
@@ -56,7 +57,7 @@
       </tbody>
     </table>
   </div>
-  <p class="muted legend">Colour follows accuracy: <span class="acc-high">80%+</span> · <span class="acc-mid">50-79%</span> · <span class="acc-low">under 50%</span> · <span class="acc-zero">no hits</span>. Hover a cell for all three numbers.</p>
+  <p class="muted legend">Colour follows accuracy: <span class="acc-high">{{ high_accuracy }}%+</span> · <span class="acc-mid">{{ mid_accuracy }}-{{ high_accuracy - 1 }}%</span> · <span class="acc-low">under {{ mid_accuracy }}%</span> · <span class="acc-zero">no hits</span>. Hover a cell for all three numbers.</p>
 </section>
 {% endif %}
 {% endblock %}

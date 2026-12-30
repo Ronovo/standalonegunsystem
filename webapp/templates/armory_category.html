@@ -1,7 +1,7 @@
 {% extends "base.html" %}
 {% from "_macros.html" import back_link, weapon_cards with context %}
 {% block title %}{{ category }}{% endblock %}
-{% block back %}{{ back_link(url_for('main.armory'), "Weapon types") }}{% endblock %}
+{% block back %}{{ back_link(url_for('main.armory'), "Categories") }}{% endblock %}
 {% block content %}
 <section class="panel">
   <h1 class="panel-title">ARMORY · {{ category|upper }}</h1>

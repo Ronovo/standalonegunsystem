@@ -32,12 +32,12 @@
   <h2 class="panel-title">TOTALS FOR ALL SHOTS</h2>
   <div class="tiles">
     <div class="tile"><span class="caption">Shots</span><strong>{{ totals.shots }}</strong></div>
-    <div class="tile"><span class="caption">Accuracy</span><strong class="{{ totals|accuracy_class }}">{{ totals.accuracy }}%</strong></div>
+    <div class="tile"><span class="caption">Accuracy</span><strong class="{{ totals.accuracy|chance_class }}">{{ totals.accuracy }}%</strong></div>
     <div class="tile"><span class="caption">Critical hits</span><strong>{{ totals.crits }}</strong></div>
     <div class="tile"><span class="caption">Dummies destroyed</span><strong>{{ totals.destroyed }}</strong></div>
     <div class="tile"><span class="caption">Damage</span><strong>{{ totals.damage }}</strong></div>
   </div>
-  {{ meter(totals.accuracy, 100, "wide " ~ (totals|accuracy_class)) }}
+  {{ meter(totals.accuracy, 100, "wide " ~ (totals.accuracy|chance_class)) }}
 
   {% if report.magazines|length < 2 %}
   <p class="muted">Fire more than one magazine to get a report by magazine.</p>
@@ -47,7 +47,7 @@
     {% for magazine in report.magazines %}
       {% set pct = magazine.accuracy|percent %}
       <div class="lane-bar" title="Magazine {{ loop.index }}: {{ magazine.hits }}/{{ magazine.shots }} hits">
-        <span class="lane-fill {{ magazine|accuracy_class }}" style="--v: {{ pct }}%; --i: {{ loop.index0 }}"></span>
+        <span class="lane-fill {{ magazine.accuracy|chance_class }}" style="--v: {{ pct }}%; --i: {{ loop.index0 }}"></span>
         <span class="caption">{{ loop.index }}</span>
       </div>
     {% endfor %}
@@ -64,7 +64,7 @@
           <tr>
             <td>{{ loop.index }}</td><td>{{ magazine.shots }}</td><td>{{ magazine.hits }}</td><td>{{ magazine.misses }}</td>
             <td>{{ magazine.crits }}</td><td>{{ magazine.destroyed }}</td><td>{{ magazine.damage }}</td>
-            <td class="{{ magazine|accuracy_class }}">{{ magazine.accuracy }}%</td>
+            <td class="{{ magazine.accuracy|chance_class }}">{{ magazine.accuracy }}%</td>
           </tr>
         {% endfor %}
       </tbody>

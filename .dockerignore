@@ -6,7 +6,6 @@
 *.egg-info
 build
 dist
-Balance Reports
 node_modules
 coverage
 .coverage

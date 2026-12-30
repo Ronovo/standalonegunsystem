@@ -49,6 +49,6 @@ COPY --chown=gunsystem --from=js-coverage /src/coverage/js ./coverage/js
 USER gunsystem
 EXPOSE 8000
 
-# One worker only: the last balance run and the session signing key live in process memory.
+# One worker only: balance results are kept in process memory.
 ENTRYPOINT ["git-sync"]
 CMD ["gunicorn", "--bind", "0.0.0.0:8000", "--workers", "1", "--threads", "4", "--timeout", "120", "webapp:create_app()"]

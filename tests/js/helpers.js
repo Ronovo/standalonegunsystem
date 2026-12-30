@@ -29,6 +29,17 @@ export function trackListeners() {
   });
 }
 
+export function blockStorage() {
+  const blocked = () => {
+    throw new Error('blocked');
+  };
+  vi.stubGlobal('localStorage', { getItem: blocked, setItem: blocked });
+}
+
+export function setReducedMotion(preferred) {
+  vi.stubGlobal('matchMedia', vi.fn(() => ({ matches: preferred })));
+}
+
 /* Runs the named scripts against the given markup, in order, the way the page's scripts run once the body is
    parsed. */
 export async function loadScripts(names, html = '') {

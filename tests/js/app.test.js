@@ -19,7 +19,6 @@ afterEach(() => {
   vi.useRealTimers();
 });
 
-/* Runs app.js against the given markup, the way the page's deferred script runs once the body is parsed. */
 async function load(html, fetch = vi.fn(() => new Promise(() => {}))) {
   vi.stubGlobal('fetch', fetch);
   await loadScripts(['app.js'], html);
